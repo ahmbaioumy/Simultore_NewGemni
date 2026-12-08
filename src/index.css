@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+:root {
+  --sq-sidebar-bg: #0a0a0a;
+  --sq-sidebar-border: #1f1f23;
+  --sq-sidebar-hover: #18181b;
+  --sq-sidebar-text: #a1a1aa;
+  --sq-sidebar-text-active: #ffffff;
+  --sq-red: #e11d2e;
+  --sq-red-hover: #be1222;
+  --sq-red-soft: #fef2f2;
+  --sq-red-border: #fecaca;
+  --sq-main-bg: #f3f4f6;
+  --sq-card-bg: #ffffff;
+  --sq-card-border: #e5e7eb;
+  --sq-text: #111827;
+  --sq-text-muted: #6b7280;
+  --sq-amber: #d97706;
+  --sq-amber-soft: #fffbeb;
+  --sq-amber-border: #fde68a;
+  --sq-black: #0a0a0a;
+  --sq-table-head-bg: #111827;
+  --sq-table-head-text: #ffffff;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--sq-main-bg);
+  color: var(--sq-text);
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-mono-num {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom scrollbar for high-density tables and dark sidebar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.35);
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.55);
+}

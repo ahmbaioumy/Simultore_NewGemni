@@ -1,0 +1,6 @@
+{
+  "name": "Queue Sim — Random-Arrival Queue Simulator",
+  "description": "Zero-dependency random-arrival discrete event queue simulator, greedy seat roster builder, minimum-seat finder, Erlang validation, and Excel exporter.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
