@@ -58,6 +58,70 @@ export function computeContiguous247Flags(windows: WindowInstance[]): Uint8Array
   return contToNext;
 }
 
+export interface EdgeEffectHandlingSummary {
+  applied: boolean;
+  edgeMinutesEachEnd: number;
+  excludedStartSlots: number;
+  excludedEndSlots: number;
+  excludedTotalSlots: number;
+  methodLabel: string;
+  description: string;
+}
+
+export function compute247EdgeTrim(
+  windows: WindowInstance[],
+  slotMinutes: number
+): { mask: Uint8Array; info: EdgeEffectHandlingSummary } {
+  const W = windows.length;
+  const totalSlots = windows.reduce((s, w) => s + w.slotCount, 0);
+  const mask = new Uint8Array(totalSlots);
+  const contToNext = computeContiguous247Flags(windows);
+  const isCont247MultiDay =
+    W >= 2 &&
+    contToNext.some((c) => c === 1) &&
+    windows.every((w) => w.openMin === 0 && w.closeMin === 1440);
+
+  if (!isCont247MultiDay) {
+    return {
+      mask,
+      info: {
+        applied: false,
+        edgeMinutesEachEnd: 0,
+        excludedStartSlots: 0,
+        excludedEndSlots: 0,
+        excludedTotalSlots: 0,
+        methodLabel: 'Full horizon included (non-24/7 or single window)',
+        description: 'All open intervals are included in headline KPIs and interval floor checks.',
+      },
+    };
+  }
+
+  const edgeSlots = Math.max(1, Math.round(120 / Math.max(1, slotMinutes)));
+  const firstCount = Math.min(edgeSlots, windows[0].slotCount);
+  for (let s = 0; s < firstCount; s++) {
+    mask[s] = 1;
+  }
+  const lastWin = windows[W - 1];
+  const lastOffset = totalSlots - lastWin.slotCount;
+  const lastCount = Math.min(edgeSlots, lastWin.slotCount);
+  for (let s = lastWin.slotCount - lastCount; s < lastWin.slotCount; s++) {
+    if (s >= 0) mask[lastOffset + s] = 1;
+  }
+  const excludedTotal = firstCount + lastCount;
+  return {
+    mask,
+    info: {
+      applied: true,
+      edgeMinutesEachEnd: 120,
+      excludedStartSlots: firstCount,
+      excludedEndSlots: lastCount,
+      excludedTotalSlots: excludedTotal,
+      methodLabel: 'Exclude first 2h & last 2h (24/7 boundary trim)',
+      description: `24/7 multi-day continuity excludes the first 2h (${windows[0].displayDate} 00:00–02:00, ${firstCount} slots) cold-start and last 2h (${lastWin.displayDate} 22:00–24:00, ${lastCount} slots) boundary drain from headline KPIs and Interval Floor checks while preserving full-horizon H+V+U=S conservation.`,
+    },
+  };
+}
+
 export function parseEligibleIntervalsCsv(
   text: string,
   slotMinutes: number,

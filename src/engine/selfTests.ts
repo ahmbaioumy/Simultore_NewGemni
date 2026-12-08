@@ -14,6 +14,7 @@ import { buildGreedyRoster } from './roster';
 import {
   OUTCOME_ABANDONED_AT_CLOSE,
   OUTCOME_ANSWERED_IN_SLA,
+  computeErlangPerfectRosterSeats,
   evaluateSeatCount,
   generateReplicationCalls,
   runMinimumSeatSearch,
@@ -1228,6 +1229,268 @@ export function runAllSelfTests(baseCfg: AppConfig): SelfTestResult[] {
       expected: 'Default starts=every 2h; 24/7 datasets default to auto_eligible; result compares floor/shifts vs Simple min',
       observed: `2h=${default2hOk}, auto247=${autoDefault247Ok}, cmp=${cmpOk} (agDay=${ev.rosteredAgentsPerDay} vs simple=${ev.simpleModeComparison?.simpleModeMinSeats ?? '?'})`,
       passed: default2hOk && autoDefault247Ok && cmpOk,
+    });
+  }
+
+  // Test 37: 24/7 Simple-mode seats vs per-slot Erlang C sum (fixed-shift shape & midnight continuity overhead)
+  {
+    const eCfg = cloneConfig(cfg);
+    eCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '00:00';
+      w.closeTime = '24:00';
+    });
+    eCfg.seats.productiveHoursPerDay = 8;
+    eCfg.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+    eCfg.targets.ans = { enabled: false, minPct: 90 };
+    eCfg.targets.patience = { mode: 'none', meanOrCutoffSec: 180 };
+    eCfg.sim.rSearch = 8;
+    eCfg.sim.rFinal = 12;
+
+    // 7-day 24/7 diurnal profile calibrated to ~10 Erlangs mean (~17 Erlang-C seats/day vs ~19-20 DES seats)
+    const eRows: string[] = ['Date,Interval,Vol,AHT'];
+    const profile = [
+      4, 3, 2, 2, 2, 2, 3, 4, 6, 8, 12, 16,
+      19, 21, 22, 22, 20, 19, 18, 17, 17, 16, 15, 14,
+      14, 15, 16, 16, 15, 15, 14, 13, 12, 12, 11, 10,
+      10, 11, 11, 12, 12, 11, 10, 9, 8, 7, 6, 5,
+    ];
+    for (let day = 1; day <= 7; day++) {
+      const dd = String(day).padStart(2, '0');
+      for (let s = 0; s < 48; s++) {
+        const hh = Math.floor((s * 30) / 60);
+        const mm = (s * 30) % 60;
+        const ts = `${hh < 10 ? '0' + hh : hh}:${mm === 0 ? '00' : '30'}`;
+        eRows.push(`${dd}/10/2026,${ts},${profile[s]},500`);
+      }
+    }
+    const eRaw = parseRawCsv(eRows.join('\n'), eCfg);
+    const eDem = processDemandData(eRaw, eRaw.detectedMapping, '__ALL__', eCfg);
+    const erlangShape = computeErlangPerfectRosterSeats(eDem, eCfg);
+    const simpleRes = runMinimumSeatSearch(eDem, eCfg);
+    const simpleSeats = simpleRes.acceptedSeats ?? 0;
+
+    const pass =
+      simpleRes.status === 'COMPLETED' &&
+      erlangShape.perSlotFracDailySeats > 10 &&
+      erlangShape.perSlotIntDailySeats > erlangShape.perSlotFracDailySeats &&
+      simpleSeats >= Math.ceil(erlangShape.perSlotIntDailySeats);
+
+    results.push({
+      id: 37,
+      name: '24/7 fixed-shift seat count vs per-slot Erlang C perfect-shape sum',
+      expected: 'DES 8h fixed-shift acceptedSeats >= ceil(per-slot Erlang C daily seats) > fractional Erlang C',
+      observed: `erlangFrac=${erlangShape.perSlotFracDailySeats.toFixed(2)}, erlangInt=${erlangShape.perSlotIntDailySeats.toFixed(2)}, simpleDES=${simpleSeats} (+${(simpleSeats - erlangShape.perSlotIntDailySeats).toFixed(2)} shape/continuity overhead)`,
+      passed: pass,
+    });
+  }
+
+  // Test 38: What-If reliability (same CRN seed, full rep verify > 20, strict monotonicity)
+  {
+    const wCfg = cloneConfig(cfg);
+    wCfg.agentSim.staffingInputType = 'template_search';
+    wCfg.agentSim.replications = 24;
+    wCfg.sim.rSearch = 6;
+    wCfg.sim.rFinal = 24;
+    wCfg.agentSim.whatIfShocks = { volumePct: 10, ahtPct: 10, shrinkagePts: 3 };
+    const expectedSeed = wCfg.agentSim.seed + wCfg.sim.finalSeedBase;
+    const wEv = runAgentPoolSearch(uatDemand, wCfg, { includeWhatIf: true });
+
+    const baseRow = wEv.whatIfRows[0];
+    const sameSeedOk =
+      wEv.whatIfRows.length === 5 &&
+      wEv.whatIfRows.every((r) => r.seedBaseUsed === expectedSeed);
+    const fullRepsOk =
+      wEv.whatIfRows.every((r) => (r.replicationsVerified ?? 0) >= wCfg.agentSim.replications);
+    const monotoneOk =
+      Boolean(baseRow) &&
+      wEv.whatIfRows.every(
+        (r) =>
+          r.requiredHeadcountExact >= baseRow.requiredHeadcountExact - 1e-9 &&
+          r.requiredHeadcountCeil >= baseRow.requiredHeadcountCeil &&
+          r.deltaHeadcount >= 0 &&
+          r.passedTargets
+      );
+
+    results.push({
+      id: 38,
+      name: 'Agent Sim What-If CRN seed parity, full-rep verification (>20) & monotonicity',
+      expected: 'All 5 What-If rows share baseline seed, verify >=24 reps, pass targets & maintain HC >= baseline',
+      observed: `sameSeed=${sameSeedOk} (seed=${expectedSeed}), fullReps=${fullRepsOk} (${wEv.whatIfRows.map((r) => r.replicationsVerified).join(',')}), monotone=${monotoneOk}, HCs=[${wEv.whatIfRows.map((r) => r.requiredHeadcountCeil).join(',')}]`,
+      passed: sameSeedOk && fullRepsOk && monotoneOk,
+    });
+  }
+
+  // Test 39: Non-minimal baseline verification (pool-1 & pool-2 checked at full reps with same seed)
+  {
+    const mCfg = cloneConfig(cfg);
+    mCfg.agentSim.staffingInputType = 'template_search';
+    mCfg.agentSim.replications = 16;
+    mCfg.sim.rSearch = 6;
+    mCfg.sim.rFinal = 16;
+    const seedBase = mCfg.agentSim.seed + mCfg.sim.finalSeedBase;
+
+    const mEv = runAgentPoolSearch(uatDemand, mCfg, { includeWhatIf: false });
+    const mv = mEv.minimalityVerification;
+    const pool = mEv.seatsOrPoolSize;
+    const evM1 = evaluateAgentScenario(uatDemand, pool - 1, mCfg, { replications: 16, seedBase, includeWhatIf: false });
+    const evM2 = evaluateAgentScenario(uatDemand, pool - 2, mCfg, { replications: 16, seedBase, includeWhatIf: false });
+
+    const mvOk =
+      Boolean(mv) &&
+      mv!.confirmedMinimum === true &&
+      mv!.poolMinus1Tested === pool - 1 &&
+      mv!.poolMinus1Passed === false &&
+      mv!.poolMinus2Tested === pool - 2 &&
+      mv!.poolMinus2Passed === false &&
+      mEv.passed &&
+      !evM1.passed &&
+      !evM2.passed;
+
+    results.push({
+      id: 39,
+      name: 'Agent Sim baseline minimality (pool-1 & pool-2 tested at full reps with same seed)',
+      expected: 'Accepted pool passes while pool-1 and pool-2 fail at full reps with same seed',
+      observed: `pool=${pool}(${mEv.passed}), m1=${pool - 1}(${evM1.passed}), m2=${pool - 2}(${evM2.passed}), confirmed=${mv?.confirmedMinimum}`,
+      passed: mvOk,
+    });
+  }
+
+  // Test 40: 24/7 edge-effect handling (first 2h & last 2h excluded from Interval Floor & headline KPIs)
+  {
+    const eCfg = cloneConfig(cfg);
+    eCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '00:00';
+      w.closeTime = '24:00';
+    });
+    eCfg.seats.productiveHoursPerDay = 8;
+    eCfg.randomness.arrivalPattern = 'evenly_spaced';
+    eCfg.randomness.ahtDist = 'fixed';
+    eCfg.levels.intervalFloor = { enabled: true, slaPct: 80, ansMinPct: 80, minVolumeToQualify: 5, minPassSharePct: 95 };
+
+    // 2 contiguous 24h days (96 slots); put vol=10 everywhere (>= minVol 5)
+    const rows: string[] = ['Date,Interval,Vol,AHT'];
+    for (const d of ['01/12/2026', '02/12/2026']) {
+      for (let s = 0; s < 48; s++) {
+        const hh = Math.floor((s * 30) / 60);
+        const mm = (s * 30) % 60;
+        const ts = `${hh < 10 ? '0' + hh : hh}:${mm === 0 ? '00' : '30'}`;
+        rows.push(`${d},${ts},10,300`);
+      }
+    }
+    const raw = parseRawCsv(rows.join('\n'), eCfg);
+    const dem = processDemandData(raw, raw.detectedMapping, '__ALL__', eCfg);
+    const simEv = evaluateSeatCount(dem, 9, eCfg, 2, 12345, 'final');
+
+    const first4 = simEv.byInterval.slice(0, 4);
+    const last4 = simEv.byInterval.slice(-4);
+    const core = simEv.byInterval.slice(4, -4);
+    const edgeMarkedOk =
+      Boolean(simEv.edgeEffectHandling?.applied) &&
+      simEv.edgeEffectHandling?.excludedTotalSlots === 8 &&
+      first4.every((r) => r.edgeExcluded === true && r.qualifiesForFloor === false) &&
+      last4.every((r) => r.edgeExcluded === true && r.qualifiesForFloor === false) &&
+      core.every((r) => r.edgeExcluded === false && r.qualifiesForFloor === true);
+    const headlineSumOk = Math.round(simEv.overall.offered.mean) === 88 * 10; // 88 core slots * 10 calls/slot
+    const agEv = evaluateAgentScenario(dem, 9, eCfg, { replications: 2, seedBase: 12345, includeWhatIf: false });
+    const agEdgeOk =
+      agEv.headcountAssumptions.edgeEffectHandling.applied === true &&
+      Math.round(agEv.overall.offered.mean) === 88 * 10 &&
+      agEv.overall.conservationErrorMaxSec < 1e-4;
+    const non247Ev = evaluateSeatCount(uatDemand, 11, cfg, 2, 12345, 'final');
+    const non247Untrimmed = non247Ev.edgeEffectHandling?.applied === false;
+
+    results.push({
+      id: 40,
+      name: '24/7 edge-effect handling (first/last 2h excluded from floor & headline KPIs)',
+      expected: 'Multi-day 24/7 trims 8 edge slots (880 core calls, H+V+U=S exact); non-24/7 untrimmed',
+      observed: `edgeOk=${edgeMarkedOk}, simOffered=${simEv.overall.offered.mean.toFixed(0)}/880, agOffered=${agEv.overall.offered.mean.toFixed(0)}/880, non247=${non247Untrimmed}`,
+      passed: edgeMarkedOk && headlineSumOk && agEdgeOk && non247Untrimmed && simEv.auditPassed,
+    });
+  }
+
+  // Test 41: Agent occupancy breakdown & cost of restricting shift starts vs 2h roster (in HC)
+  {
+    const oCfg = cloneConfig(cfg);
+    oCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '00:00';
+      w.closeTime = '24:00';
+    });
+    oCfg.targets.sla = { enabled: true, pct: 75, thresholdSec: 20 };
+    oCfg.targets.ans = { enabled: true, minPct: 80 };
+    oCfg.agentSim.staffingInputType = 'auto_eligible';
+    oCfg.agentSim.eligibleStartsEnabled = true;
+    oCfg.agentSim.eligibleStartIntervals = ['00:00', '08:00', '16:00']; // Restricted 3-wave vs 2h default
+    oCfg.agentSim.breakRules.peakProtectionEnabled = false;
+    oCfg.agentSim.autoShiftTemplate = {
+      ...oCfg.agentSim.autoShiftTemplate,
+      lengthHours: 8,
+      paidBreaksCount: 2,
+      paidBreakMin: 15,
+      lunchMin: 30,
+      scheduledAuxMin: 15,
+      auxType: 'meeting',
+      acwSecPerCall: 20,
+    };
+    oCfg.agentSim.replications = 6;
+    oCfg.sim.rSearch = 6;
+    oCfg.sim.rFinal = 6;
+
+    const rows: string[] = ['Date,Interval,Vol,AHT'];
+    const profile = [
+      4, 4, 4, 4, 4, 4, 5, 6, 8, 10, 14, 16,
+      18, 18, 18, 16, 15, 14, 12, 12, 12, 12, 10, 10,
+      8, 8, 8, 8, 8, 8, 7, 7, 6, 6, 6, 6,
+      6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4,
+    ];
+    for (const d of ['01/12/2026', '02/12/2026']) {
+      for (let s = 0; s < 48; s++) {
+        const hh = Math.floor((s * 30) / 60);
+        const mm = (s * 30) % 60;
+        const ts = `${hh < 10 ? '0' + hh : hh}:${mm === 0 ? '00' : '30'}`;
+        rows.push(`${d},${ts},${profile[s]},300`);
+      }
+    }
+    const raw = parseRawCsv(rows.join('\n'), oCfg);
+    const dem = processDemandData(raw, raw.detectedMapping, '__ALL__', oCfg);
+    const ev = runAgentPoolSearch(dem, oCfg, { includeWhatIf: true });
+
+    const ob = ev.occupancyBreakdown;
+    const sumPct =
+      (ob?.talkPctOfGross ?? 0) +
+      (ob?.acwPctOfGross ?? 0) +
+      (ob?.idlePctOfGross ?? 0) +
+      (ob?.unavailPctOfGross ?? 0) +
+      (ob?.breakPctOfGross ?? 0) +
+      (ob?.lunchPctOfGross ?? 0) +
+      (ob?.auxPctOfGross ?? 0);
+
+    const obOk =
+      Boolean(ob) &&
+      Math.abs(sumPct - 100) < 0.05 &&
+      (ob?.breakHoursMean ?? 0) > 0 &&
+      (ob?.lunchHoursMean ?? 0) > 0 &&
+      (ob?.meetingHoursMean ?? 0) > 0 &&
+      (ob?.acwHoursMean ?? 0) > 0 &&
+      ob?.simpleModeOccupancyPct !== null &&
+      ob!.agentFloorOccupancyPct < ob!.simpleModeOccupancyPct!;
+
+    const src = ev.startRestrictionCost;
+    const costOk =
+      Boolean(src) &&
+      src!.isSameAs2hRoster === false &&
+      src!.twoHourHeadcountExact > 0 &&
+      src!.extraHeadcountExactVs2h >= 0 &&
+      src!.extraHeadcountCeilVs2h >= 0;
+
+    results.push({
+      id: 41,
+      name: 'Agent occupancy breakdown (breaks/lunch/aux/ACW/shape) & start-restriction HC cost vs 2h',
+      expected: 'Gross time sums to 100%, agent Occ < simple Occ with full state split, restricted starts >= 2h HC',
+      observed: `sum=${sumPct.toFixed(2)}%, agOcc=${ob?.agentFloorOccupancyPct.toFixed(1)}% vs simOcc=${ob?.simpleModeOccupancyPct?.toFixed(1)}%, extraVs2h=+${src?.extraHeadcountExactVs2h.toFixed(2)} HC (ceil +${src?.extraHeadcountCeilVs2h})`,
+      passed: obOk && costOk,
     });
   }
 

@@ -241,15 +241,35 @@ export const AgentSimView: React.FC<{
     { key: 'ansPct', label: 'Ans %', type: 'percent', render: (r) => `${r.ansPct.toFixed(2)}%` },
     { key: 'occupancyPct', label: 'Occ %', type: 'percent', render: (r) => `${r.occupancyPct.toFixed(2)}%` },
     {
+      key: 'replicationsVerified',
+      label: 'Reps',
+      type: 'number',
+      render: (r) => (
+        <span className="font-mono-num" title={r.seedBaseUsed !== undefined ? `CRN seed ${r.seedBaseUsed}` : undefined}>
+          {r.replicationsVerified ?? '—'}
+        </span>
+      ),
+    },
+    {
       key: 'passedTargets',
       label: 'Status',
       type: 'string',
       render: (r) => (
-        <span className={`rounded px-2 py-0.5 text-[10px] font-bold text-white ${r.passedTargets ? 'bg-black' : 'bg-[var(--sq-red)]'}`}>
-          {r.passedTargets ? 'PASS' : 'FAIL'}
-        </span>
+        <div className="flex flex-wrap items-center gap-1">
+          <span className={`rounded px-2 py-0.5 text-[10px] font-bold text-white ${r.passedTargets ? 'bg-black' : 'bg-[var(--sq-red)]'}`}>
+            {r.passedTargets ? 'PASS' : 'FAIL'}
+          </span>
+          {r.monotonicityFlagged && (
+            <span
+              title={r.monotonicityNote || 'Monte Carlo noise broke monotonicity; re-searched with more replications'}
+              className="rounded border border-amber-400 bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900"
+            >
+              FLAGGED (RE-SEARCHED)
+            </span>
+          )}
+        </div>
       ),
-      exportValue: (r) => (r.passedTargets ? 'PASS' : 'FAIL'),
+      exportValue: (r) => `${r.passedTargets ? 'PASS' : 'FAIL'}${r.monotonicityFlagged ? ' [FLAGGED]' : ''}`,
     },
   ];
 
@@ -1197,10 +1217,10 @@ export const AgentSimView: React.FC<{
             <div className="rounded-xl border border-neutral-200 bg-white px-5 py-3 text-xs text-neutral-800 flex flex-wrap items-center justify-between gap-2">
               <div>
                 <span className="font-semibold text-neutral-900">Shift-Start &amp; Break Cost vs Simple-Mode Minimum:</span>{' '}
-                Auto-Eligible needs{' '}
-                <strong className="font-mono-num">{result.simpleModeComparison.agentRosteredPerDay}</strong> daily rostered shift-seats
-                {' '}(peak concurrent floor: <strong className="font-mono-num">{result.simpleModeComparison.agentPeakFloorSeats}</strong>)
-                {' '}vs Simple-mode unrestricted minimum of{' '}
+                Rostered{' '}
+                <strong className="font-mono-num">{result.simpleModeComparison.agentRosteredPerDay}</strong> daily shifts
+                {' '}(peak floor: <strong className="font-mono-num">{result.simpleModeComparison.agentPeakFloorSeats}</strong>)
+                {' '}vs Simple-mode minimum of{' '}
                 <strong className="font-mono-num">{result.simpleModeComparison.simpleModeMinSeats}</strong> seats
                 {' '}(<span className={result.simpleModeComparison.deltaDailyShifts > 0 ? 'font-bold text-[var(--sq-red)]' : 'font-semibold'}>
                   {result.simpleModeComparison.deltaDailyShifts >= 0 ? '+' : ''}
@@ -1215,6 +1235,75 @@ export const AgentSimView: React.FC<{
                   ? `, ${result.simpleModeComparison.eligibleStartsCount} eligible start slots`
                   : ', unrestricted starts'}
                 ).
+              </div>
+            </div>
+          )}
+
+          {result.startRestrictionCost && (
+            <div className="rounded-xl border border-neutral-200 bg-white px-5 py-3.5 text-xs text-neutral-800 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-neutral-900">
+                  Cost of Restricting Shift Starts vs 2-Hour Roster (in Headcount)
+                </span>
+                <span className={`rounded px-2 py-0.5 font-mono text-[10px] font-bold text-white ${result.startRestrictionCost.extraHeadcountCeilVs2h > 0 ? 'bg-[var(--sq-red)]' : 'bg-black'}`}>
+                  {result.startRestrictionCost.isSameAs2hRoster
+                    ? '0 EXTRA HC (2H BASELINE)'
+                    : `${result.startRestrictionCost.extraHeadcountCeilVs2h >= 0 ? '+' : ''}${result.startRestrictionCost.extraHeadcountCeilVs2h} HC (${result.startRestrictionCost.extraHeadcountExactVs2h >= 0 ? '+' : ''}${result.startRestrictionCost.extraHeadcountExactVs2h.toFixed(2)} exact)`}
+                </span>
+              </div>
+              <div className="text-[11px] text-neutral-600">{result.startRestrictionCost.summaryText}</div>
+            </div>
+          )}
+
+          {result.occupancyBreakdown && (
+            <div className="rounded-xl border border-neutral-200 bg-white p-5 space-y-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-neutral-900">
+                    Occupancy &amp; Shift-Time Breakdown vs Simple Mode
+                  </h3>
+                  <p className="text-[11px] text-neutral-500 mt-0.5">
+                    {result.occupancyBreakdown.summaryText}
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 font-mono-num text-[11px]">
+                  <span className="rounded border border-neutral-300 bg-neutral-50 px-2.5 py-1">
+                    Floor Occ: <strong>{result.occupancyBreakdown.agentFloorOccupancyPct.toFixed(1)}%</strong>
+                  </span>
+                  <span className="rounded border border-neutral-300 bg-neutral-50 px-2.5 py-1">
+                    Talk-Only: <strong>{result.occupancyBreakdown.agentTalkOnlyOccupancyPct.toFixed(1)}%</strong>
+                  </span>
+                  <span className="rounded border border-neutral-300 bg-neutral-50 px-2.5 py-1">
+                    Gross Talk: <strong>{result.occupancyBreakdown.agentGrossTalkPct.toFixed(1)}%</strong>
+                  </span>
+                  {result.occupancyBreakdown.simpleModeOccupancyPct !== null && (
+                    <span className="rounded bg-black px-2.5 py-1 font-bold text-white">
+                      Simple Occ: {result.occupancyBreakdown.simpleModeOccupancyPct.toFixed(1)}% ({result.occupancyBreakdown.deltaFloorOccVsSimplePts! >= 0 ? '+' : ''}{result.occupancyBreakdown.deltaFloorOccVsSimplePts!.toFixed(1)} pts)
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 lg:grid-cols-7 text-[11px]">
+                {[
+                  ['Talk (Handle H)', result.occupancyBreakdown.talkPctOfGross, result.occupancyBreakdown.handledHoursMean],
+                  ['ACW', result.occupancyBreakdown.acwPctOfGross, result.occupancyBreakdown.acwHoursMean],
+                  ['Available (Idle V)', result.occupancyBreakdown.idlePctOfGross, result.occupancyBreakdown.availableHoursMean],
+                  ['Paid Breaks', result.occupancyBreakdown.breakPctOfGross, result.occupancyBreakdown.breakHoursMean],
+                  ['Lunch', result.occupancyBreakdown.lunchPctOfGross, result.occupancyBreakdown.lunchHoursMean],
+                  ['Meetings & Train', result.occupancyBreakdown.auxPctOfGross, result.occupancyBreakdown.meetingHoursMean + result.occupancyBreakdown.trainingHoursMean],
+                  ['Unavail (Pre-End U)', result.occupancyBreakdown.unavailPctOfGross, result.occupancyBreakdown.unavailableHoursMean],
+                ].map(([lbl, pct, hrs]) => (
+                  <div key={String(lbl)} className="rounded-lg border border-neutral-200 bg-neutral-50 p-2.5">
+                    <div className="text-[10px] text-neutral-500">{lbl}</div>
+                    <div className="mt-0.5 font-mono-num text-sm font-bold text-neutral-900">
+                      {Number(pct).toFixed(1)}%
+                    </div>
+                    <div className="font-mono-num text-[10px] text-neutral-500">
+                      {Number(hrs).toFixed(1)}h
+                    </div>
+                  </div>
+                ))}
               </div>
             </div>
           )}
@@ -1241,6 +1330,34 @@ export const AgentSimView: React.FC<{
                   Non-simulated flat shrinkage: <strong>{result.headcountAssumptions.nonSimulatedShrinkagePct.toFixed(1)}%</strong> (Leave {result.shrinkage.breakdown.annualLeavePct}% + Sick {result.shrinkage.breakdown.sickPct}% + Training {result.shrinkage.breakdown.trainingPct}% + Coaching {result.shrinkage.breakdown.coachingPct}% + Attrition {result.shrinkage.breakdown.attritionPct}% — breaks, lunch &amp; scheduled aux simulated in DES)
                 </span>
               </div>
+              {result.headcountAssumptions.edgeEffectHandling && (
+                <div className="border-t border-neutral-200 pt-2 text-[11px] text-neutral-700">
+                  <strong>24/7 Edge-Effect Handling:</strong>{' '}
+                  <span className="font-semibold text-neutral-900">{result.headcountAssumptions.edgeEffectHandling.methodLabel}</span>
+                  {' — '}
+                  {result.headcountAssumptions.edgeEffectHandling.description}
+                </div>
+              )}
+              {result.minimalityVerification && (
+                <div className="border-t border-neutral-200 pt-2 text-[11px] text-neutral-700 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Baseline Minimality Check ({result.minimalityVerification.verifiedAtReps} reps, same seed):</strong>{' '}
+                    Pool <strong>{result.minimalityVerification.acceptedPool}</strong> PASS
+                    {result.minimalityVerification.poolMinus1Tested !== null
+                      ? ` · pool-1 (${result.minimalityVerification.poolMinus1Tested}) ${result.minimalityVerification.poolMinus1Passed ? 'PASS' : 'FAIL'}`
+                      : ''}
+                    {result.minimalityVerification.poolMinus2Tested !== null
+                      ? ` · pool-2 (${result.minimalityVerification.poolMinus2Tested}) ${result.minimalityVerification.poolMinus2Passed ? 'PASS' : 'FAIL'}`
+                      : ''}
+                    {result.minimalityVerification.reducedBy > 0
+                      ? ` (stepped down -${result.minimalityVerification.reducedBy} from ${result.minimalityVerification.initialBestPool})`
+                      : ''}
+                  </span>
+                  <span className={`rounded px-2 py-0.5 text-[10px] font-bold text-white ${result.minimalityVerification.confirmedMinimum ? 'bg-black' : 'bg-[var(--sq-red)]'}`}>
+                    {result.minimalityVerification.confirmedMinimum ? 'TRUE MINIMUM CONFIRMED' : 'CHECK WARNING'}
+                  </span>
+                </div>
+              )}
             </div>
           )}
 
@@ -1348,15 +1465,29 @@ export const AgentSimView: React.FC<{
           )}
 
           {resTab === 'whatif' && (
-            <DataTable
-              title="What-If Sensitivity Matrix (Volume, AHT & Shrinkage Shocks)"
-              sheetName="What If Matrix"
-              filePrefix="agent_what_if"
-              columns={whatIfCols}
-              rows={result.whatIfRows}
-              pageSize={25}
-              rowHighlight={(r) => (r.passedTargets ? undefined : 'fail')}
-            />
+            <div className="space-y-3">
+              <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-[11px] text-neutral-700">
+                All What-If scenarios reuse the baseline CRN seed and verify final pools with the full replication count ({cfg.agentSim.replications} reps), enforcing monotonic headcount for non-decreasing shocks (+Vol, +AHT, +Shrinkage).
+                {result.whatIfRows.some((r) => r.monotonicityFlagged) && (
+                  <div className="mt-1.5 font-medium text-amber-900">
+                    {result.whatIfRows
+                      .filter((r) => r.monotonicityFlagged && r.monotonicityNote)
+                      .map((r) => (
+                        <div key={r.scenario}>• {r.scenario}: {r.monotonicityNote}</div>
+                      ))}
+                  </div>
+                )}
+              </div>
+              <DataTable
+                title="What-If Sensitivity Matrix (Volume, AHT & Shrinkage Shocks)"
+                sheetName="What If Matrix"
+                filePrefix="agent_what_if"
+                columns={whatIfCols}
+                rows={result.whatIfRows}
+                pageSize={25}
+                rowHighlight={(r) => (r.passedTargets ? (r.monotonicityFlagged ? 'warn' : undefined) : 'fail')}
+              />
+            </div>
           )}
         </div>
       )}

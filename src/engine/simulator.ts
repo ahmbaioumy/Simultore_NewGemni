@@ -3,12 +3,14 @@
 
 import { AppConfig } from './config';
 import { ProcessedDemand, WindowInstance, formatMinHHMM, formatTimeSecHMS } from './csvCalendar';
-import { erlangA, erlangASAAll, erlangC, erlangSL, studentTQuantile } from './erlang';
+import { erlangA, erlangASAAll, erlangAgentsExact, erlangC, erlangSL, studentTQuantile } from './erlang';
 import { makeRng, sampleExponential, sampleHandleTime, samplePoisson } from './prng';
 import {
+  EdgeEffectHandlingSummary,
   RosterResult,
   SeatShiftBlock,
   buildGreedyRoster,
+  compute247EdgeTrim,
   computeContiguous247Flags,
   computeMinFloorSeatsLowerBound,
   getEligibleStartModMinSet,
@@ -157,6 +159,7 @@ export interface IntervalAggregated {
   pooledAsaSec: number;
   qualifiesForFloor: boolean;
   passesIntervalFloor: boolean;
+  edgeExcluded?: boolean;
 }
 
 export interface InfeasibleSlotDetail {
@@ -270,6 +273,7 @@ export interface CaseEvaluation {
   intervalFloorQualifyingCount: number;
   intervalFloorPassingCount: number;
   intervalFloorPassSharePct: number;
+  edgeEffectHandling?: EdgeEffectHandlingSummary;
 }
 
 export interface SizingSearchResult {
@@ -286,6 +290,44 @@ export interface SizingSearchResult {
   finalCase: CaseEvaluation | null;
   log: string[];
   infeasibleWorstSlots?: InfeasibleSlotDetail[];
+}
+
+export interface ErlangPerfectShapeSummary {
+  perSlotIntDailySeats: number;
+  perSlotFracDailySeats: number;
+  totalErlangIntSeatHours: number;
+  totalErlangFracSeatHours: number;
+}
+
+export function computeErlangPerfectRosterSeats(
+  demand: ProcessedDemand,
+  cfg: AppConfig
+): ErlangPerfectShapeSummary {
+  const slotHrs = cfg.slotMinutes / 60;
+  const D = Math.max(0.5, cfg.seats.productiveHoursPerDay);
+  const openDays = Math.max(1, demand.openDays);
+  const targetSl = cfg.targets.sla.enabled ? cfg.targets.sla.pct / 100 : 0.8;
+  const T = Math.max(1, cfg.targets.sla.thresholdSec);
+  const minFloor = cfg.calendar.minCoverageEnabled ? Math.max(0, Math.round(cfg.calendar.minCoverageSeats)) : 0;
+
+  let sumIntHrs = 0;
+  let sumFracHrs = 0;
+  for (const w of demand.windows) {
+    for (let s = 0; s < w.slotCount; s++) {
+      const vol = w.slotVol[s];
+      const aht = w.slotAht[s] || 1;
+      const A = (vol * aht) / Math.max(1, demand.slotSeconds);
+      const ea = A > 0 ? erlangAgentsExact(A, aht, T, targetSl) : { agents: 0, fracAgents: 0 };
+      sumIntHrs += Math.max(minFloor, ea.agents) * slotHrs;
+      sumFracHrs += Math.max(minFloor, ea.fracAgents) * slotHrs;
+    }
+  }
+  return {
+    perSlotIntDailySeats: sumIntHrs / (openDays * D),
+    perSlotFracDailySeats: sumFracHrs / (openDays * D),
+    totalErlangIntSeatHours: sumIntHrs,
+    totalErlangFracSeatHours: sumFracHrs,
+  };
 }
 
 function isoToDayNum(iso: string): number {
@@ -1108,6 +1150,10 @@ export function simulateSingleReplication(
   }
 
   // Bucket call-based KPIs by arrival window and arrival slot (Section 9A)
+  const edgeTrim = compute247EdgeTrim(demand.windows, cfg.slotMinutes);
+  const useEdgeTrim = edgeTrim.info.applied;
+  const edgeMask = edgeTrim.mask;
+
   let offered = 0;
   let answered = 0;
   let abandonedPatience = 0;
@@ -1120,25 +1166,26 @@ export function simulateSingleReplication(
   let sumWaitAll = 0;
   let sumWaitAband = 0;
   let longestWaitSec = 0;
-  const allWaits = new Float64Array(numCalls);
+  const headlineWaits: number[] = [];
 
   for (let c = 0; c < numCalls; c++) {
     const wi = calls.windowIdx[c];
     const gSlot = winSlotOffset[wi] + calls.slotIdx[c];
     const w = calls.waitTime[c];
     const oc = calls.outcome[c];
-    allWaits[c] = w;
-    offered++;
-    sumWaitAll += w;
-    if (w > longestWaitSec) longestWaitSec = w;
+    const inHeadline = !useEdgeTrim || !edgeMask[gSlot];
+    if (inHeadline) {
+      headlineWaits.push(w);
+      offered++;
+      sumWaitAll += w;
+      if (w > longestWaitSec) longestWaitSec = w;
+    }
     if (w > dayLongestWait[wi]) dayLongestWait[wi] = w;
     if (w > slotLongestWait[gSlot]) slotLongestWait[gSlot] = w;
 
     if (oc === OUTCOME_ANSWERED_IN_SLA || oc === OUTCOME_ANSWERED_LATE) {
-      answered++;
       dayAnswered[wi]++;
       slotAnswered[gSlot]++;
-      sumWaitAnswered += w;
       dayAsaSum[wi] += w;
       dayAsaCount[wi]++;
       slotAsaSum[gSlot] += w;
@@ -1146,14 +1193,16 @@ export function simulateSingleReplication(
       daySlaDenom[wi]++;
       slotSlaDenom[gSlot]++;
       if (oc === OUTCOME_ANSWERED_IN_SLA) {
-        answeredInSla++;
         dayInSla[wi]++;
         slotInSla[gSlot]++;
-      } else {
-        answeredLate++;
+      }
+      if (inHeadline) {
+        answered++;
+        sumWaitAnswered += w;
+        if (oc === OUTCOME_ANSWERED_IN_SLA) answeredInSla++;
+        else answeredLate++;
       }
     } else {
-      sumWaitAband += w;
       if (includeAbandInAsa) {
         dayAsaSum[wi] += w;
         dayAsaCount[wi]++;
@@ -1163,18 +1212,12 @@ export function simulateSingleReplication(
       dayAbandoned[wi]++;
       slotAbandoned[gSlot]++;
       if (oc === OUTCOME_ABANDONED_AT_CLOSE) {
-        abandonedAtClose++;
         dayAbandonedAtClose[wi]++;
       } else {
-        abandonedPatience++;
         dayAbandonedPatience[wi]++;
-        if (oc === OUTCOME_ABANDONED_SHORT) {
-          abandonedShort++;
-        }
       }
       if (slaDenomMode === 'answered_plus_abandoned_after_T') {
         if (oc !== OUTCOME_ABANDONED_SHORT && w > T) {
-          abandonedAfterT++;
           daySlaDenom[wi]++;
           slotSlaDenom[gSlot]++;
         }
@@ -1182,11 +1225,28 @@ export function simulateSingleReplication(
         daySlaDenom[wi]++;
         slotSlaDenom[gSlot]++;
       }
+      if (inHeadline) {
+        sumWaitAband += w;
+        if (oc === OUTCOME_ABANDONED_AT_CLOSE) {
+          abandonedAtClose++;
+        } else {
+          abandonedPatience++;
+          if (oc === OUTCOME_ABANDONED_SHORT) {
+            abandonedShort++;
+          }
+        }
+        if (slaDenomMode === 'answered_plus_abandoned_after_T') {
+          if (oc !== OUTCOME_ABANDONED_SHORT && w > T) {
+            abandonedAfterT++;
+          }
+        }
+      }
     }
   }
 
-  allWaits.sort();
-  const p90WaitSec = numCalls > 0 ? allWaits[Math.min(numCalls - 1, Math.floor(0.9 * (numCalls - 1)))] : 0;
+  headlineWaits.sort((a, b) => a - b);
+  const hwCount = headlineWaits.length;
+  const p90WaitSec = hwCount > 0 ? headlineWaits[Math.min(hwCount - 1, Math.floor(0.9 * (hwCount - 1)))] : 0;
 
   const abandoned = abandonedPatience + abandonedAtClose;
   const slaDenom = slaDenomMode === 'answered_plus_abandoned_after_T' ? answered + abandonedAfterT : offered;
@@ -1205,18 +1265,44 @@ export function simulateSingleReplication(
   let availableSec = 0;
   let unavailableSec = 0;
   let totalWinSec = 0;
-  for (let wi = 0; wi < W; wi++) {
-    staffedSec += dayStaffedSec[wi];
-    handledSec += dayHandledSec[wi];
-    availableSec += dayAvailableSec[wi];
-    unavailableSec += dayUnavailableSec[wi];
-    totalWinSec += demand.windows[wi].slotCount * slotSec;
+  let headlineQueueArea = 0;
+  let headlineMaxQueue = 0;
+  let headlinePlannedWorkloadSec = 0;
+
+  if (useEdgeTrim) {
+    for (let wi = 0; wi < W; wi++) {
+      const w = demand.windows[wi];
+      const off = winSlotOffset[wi];
+      for (let s = 0; s < w.slotCount; s++) {
+        const gSlot = off + s;
+        if (edgeMask[gSlot]) continue;
+        staffedSec += slotStaffedSec[gSlot];
+        handledSec += slotHandledSec[gSlot];
+        availableSec += slotAvailableSec[gSlot];
+        unavailableSec += slotUnavailableSec[gSlot];
+        headlineQueueArea += slotQueueArea[gSlot];
+        if (slotMaxQueue[gSlot] > headlineMaxQueue) headlineMaxQueue = slotMaxQueue[gSlot];
+        totalWinSec += slotSec;
+        headlinePlannedWorkloadSec += w.slotVol[s] * w.slotAht[s];
+      }
+    }
+  } else {
+    for (let wi = 0; wi < W; wi++) {
+      staffedSec += dayStaffedSec[wi];
+      handledSec += dayHandledSec[wi];
+      availableSec += dayAvailableSec[wi];
+      unavailableSec += dayUnavailableSec[wi];
+      totalWinSec += demand.windows[wi].slotCount * slotSec;
+    }
+    headlineQueueArea = totalQueueArea;
+    headlineMaxQueue = maxQueueOverall;
+    headlinePlannedWorkloadSec = demand.totalWorkloadSeconds;
   }
 
   const occupancyPct = handledSec + availableSec > 0 ? (handledSec / (handledSec + availableSec)) * 100 : 0;
   const utilizationPct = staffedSec > 0 ? ((handledSec + availableSec) / staffedSec) * 100 : 0;
-  const workloadRatioPct = staffedSec > 0 ? (demand.totalWorkloadSeconds / staffedSec) * 100 : 0;
-  const avgQueue = totalWinSec > 0 ? totalQueueArea / totalWinSec : 0;
+  const workloadRatioPct = staffedSec > 0 ? (headlinePlannedWorkloadSec / staffedSec) * 100 : 0;
+  const avgQueue = totalWinSec > 0 ? headlineQueueArea / totalWinSec : 0;
 
   // Per-replication pass check (for decisionBasis === 'share')
   let passesAll = true;
@@ -1253,7 +1339,7 @@ export function simulateSingleReplication(
       utilizationPct,
       workloadRatioPct,
       avgQueue,
-      maxQueue: maxQueueOverall,
+      maxQueue: useEdgeTrim ? headlineMaxQueue : maxQueueOverall,
       peakSeatsOnShift,
       passesAllTargets: passesAll,
     },
@@ -1442,6 +1528,7 @@ export function evaluateSeatCount(
   }
 
   // By Interval aggregation
+  const edgeTrim = compute247EdgeTrim(demand.windows, cfg.slotMinutes);
   const byInterval: IntervalAggregated[] = [];
   let intervalFloorQualifyingCount = 0;
   let intervalFloorPassingCount = 0;
@@ -1450,6 +1537,7 @@ export function evaluateSeatCount(
     const w = demand.windows[wi];
     for (let s = 0; s < w.slotCount; s++) {
       const idx = gSlot++;
+      const isEdgeExcluded = edgeTrim.info.applied && edgeTrim.mask[idx] === 1;
       const sStat = (fn: (o: SimSingleRepOutput) => number) => computeStat(repOutputs.map(fn), tCrit);
       const offeredStat = sStat((o) => o.slotOffered[idx]);
       const slaStat = sStat((o) => (o.slotSlaDenom[idx] > 0 ? (o.slotInSla[idx] / o.slotSlaDenom[idx]) * 100 : 100));
@@ -1473,7 +1561,7 @@ export function evaluateSeatCount(
       const pooledAnsPct = poolOffered > 0 ? (poolAnswered / poolOffered) * 100 : 100;
       const pooledAsaSec = poolAsaCount > 0 ? poolAsaSum / poolAsaCount : 0;
 
-      const qualifies = offeredStat.mean >= cfg.levels.intervalFloor.minVolumeToQualify;
+      const qualifies = !isEdgeExcluded && offeredStat.mean >= cfg.levels.intervalFloor.minVolumeToQualify;
       let intPass = true;
       if (qualifies && cfg.levels.intervalFloor.enabled) {
         if (cfg.targets.sla.enabled && pooledSlaPct < cfg.levels.intervalFloor.slaPct) intPass = false;
@@ -1516,6 +1604,7 @@ export function evaluateSeatCount(
         pooledAsaSec,
         qualifiesForFloor: qualifies,
         passesIntervalFloor: intPass,
+        edgeExcluded: isEdgeExcluded,
       });
     }
   }
@@ -1857,6 +1946,7 @@ export function evaluateSeatCount(
     intervalFloorQualifyingCount,
     intervalFloorPassingCount,
     intervalFloorPassSharePct,
+    edgeEffectHandling: edgeTrim.info,
   };
 }
 

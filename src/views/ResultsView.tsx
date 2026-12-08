@@ -17,6 +17,7 @@ import {
   SeatSummaryAggregated,
   SizingSearchResult,
   TargetCheckDetail,
+  computeErlangPerfectRosterSeats,
   simulateSingleReplication,
 } from '../engine/simulator';
 import { SheetSpec, buildXlsxBytes, timestampFileSuffix, triggerBlobDownload } from '../engine/xlsxBuilder';
@@ -196,6 +197,27 @@ export const ResultsView: React.FC<{
           </div>
         </div>
       </div>
+
+      {(() => {
+        const erlangShape = computeErlangPerfectRosterSeats(demand, cfg);
+        const diff = (searchResult.acceptedSeats ?? 0) - erlangShape.perSlotIntDailySeats;
+        return (
+          <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-xs text-neutral-700">
+            <strong className="text-neutral-900">Roster Shape &amp; 24/7 Continuity vs Per-Slot Erlang C:</strong>{' '}
+            Simulated fixed {cfg.seats.productiveHoursPerDay}h shift blocks require{' '}
+            <strong className="font-mono-num">{searchResult.acceptedSeats}</strong> daily seats vs{' '}
+            <strong className="font-mono-num">{erlangShape.perSlotIntDailySeats.toFixed(2)}</strong> integer Erlang-C seats/day (
+            <span className="font-mono-num">{erlangShape.perSlotFracDailySeats.toFixed(2)}</span> fractional) for an idealized slot-by-slot curve (
+            <strong className="font-mono-num">{diff >= 0 ? '+' : ''}{diff.toFixed(2)}</strong> seats from rigid 8h block shapes &amp; continuous cross-midnight backlog without a 24:00 reset).
+          </div>
+        );
+      })()}
+      {fc.edgeEffectHandling?.applied && (
+        <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-2 text-[11px] text-neutral-700">
+          <strong className="text-neutral-900">24/7 Edge-Effect Assumptions ({fc.edgeEffectHandling.methodLabel}):</strong>{' '}
+          {fc.edgeEffectHandling.description}
+        </div>
+      )}
     </div>
   );
 

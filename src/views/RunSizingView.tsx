@@ -4,7 +4,7 @@ import { IconAlert, IconPlay } from '../components/Icons';
 import { AppConfig } from '../engine/config';
 import { ProcessedDemand } from '../engine/csvCalendar';
 import { computeMinFloorSeatsLowerBound } from '../engine/roster';
-import { SizingSearchResult } from '../engine/simulator';
+import { SizingSearchResult, computeErlangPerfectRosterSeats } from '../engine/simulator';
 import { CompareSizingResult, SearchProgress } from '../engine/workerBridge';
 
 export const RunSizingView: React.FC<{
@@ -331,34 +331,44 @@ export const RunSizingView: React.FC<{
             </div>
           )}
 
-          {result.finalCase && (
-            <div className="grid grid-cols-2 gap-4 border-t border-neutral-200 pt-4 sm:grid-cols-4">
-              <div>
-                <div className="text-[11px] text-neutral-500">Accepted Seats</div>
-                <div className="font-mono-num text-xl font-bold text-[var(--sq-red)]">
-                  {result.acceptedSeats}
+          {result.finalCase && demand && (() => {
+            const erlangShape = computeErlangPerfectRosterSeats(demand, cfg);
+            const shapeDelta = (result.acceptedSeats ?? 0) - erlangShape.perSlotIntDailySeats;
+            return (
+              <div className="space-y-3 border-t border-neutral-200 pt-4">
+                <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                  <div>
+                    <div className="text-[11px] text-neutral-500">Accepted Seats</div>
+                    <div className="font-mono-num text-xl font-bold text-[var(--sq-red)]">
+                      {result.acceptedSeats}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-neutral-500">Required Productive Hours</div>
+                    <div className="font-mono-num text-xl font-bold text-neutral-900">
+                      {result.requiredProductiveHours.toFixed(1)} h
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-neutral-500">Headroom Hours</div>
+                    <div className="font-mono-num text-xl font-bold text-neutral-900">
+                      {result.headroomHours.toFixed(1)} h
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] text-neutral-500">Binding Target</div>
+                    <div className="text-sm font-semibold text-neutral-900 mt-1">
+                      {result.finalCase.bindingTargetLabel}
+                    </div>
+                  </div>
+                </div>
+                <div className="rounded-lg border border-neutral-200 bg-neutral-50 px-4 py-2.5 text-xs text-neutral-700">
+                  <strong className="text-neutral-900">Why {result.acceptedSeats} seats vs Erlang C perfect-shape benchmark ({erlangShape.perSlotIntDailySeats.toFixed(1)} seats/day):</strong>{' '}
+                  Per-slot integer Erlang C sums to <strong className="font-mono-num">{erlangShape.perSlotIntDailySeats.toFixed(2)}</strong> seats/day (<span className="font-mono-num">{erlangShape.perSlotFracDailySeats.toFixed(2)}</span> fractional) assuming capacity can resize every {cfg.slotMinutes} min with zero cross-slot queue carryover. Fixed {cfg.seats.productiveHoursPerDay}h shift blocks add <strong className="font-mono-num">+{shapeDelta.toFixed(1)}</strong> seats/day of shift-shape coverage across shoulder hours, and true 24/7 continuity carries late-night queue backlog and in-progress calls across midnight instead of terminating at 24:00.
                 </div>
               </div>
-              <div>
-                <div className="text-[11px] text-neutral-500">Required Productive Hours</div>
-                <div className="font-mono-num text-xl font-bold text-neutral-900">
-                  {result.requiredProductiveHours.toFixed(1)} h
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-neutral-500">Headroom Hours</div>
-                <div className="font-mono-num text-xl font-bold text-neutral-900">
-                  {result.headroomHours.toFixed(1)} h
-                </div>
-              </div>
-              <div>
-                <div className="text-[11px] text-neutral-500">Binding Target</div>
-                <div className="text-sm font-semibold text-neutral-900 mt-1">
-                  {result.finalCase.bindingTargetLabel}
-                </div>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Execution Log */}
           <div>

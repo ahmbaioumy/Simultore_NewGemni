@@ -20,7 +20,9 @@ import {
 } from './csvCalendar';
 import { studentTQuantile } from './erlang';
 import {
+  EdgeEffectHandlingSummary,
   buildGreedyRoster,
+  compute247EdgeTrim,
   computeContiguous247Flags,
   computeMinFloorSeatsLowerBound,
   getEligibleStartModMinSet,
@@ -237,6 +239,7 @@ export interface AgentIntervalGapRow {
   ansPct: number;
   occupancyPct: number;
   breakAuxSeats: number;
+  edgeExcluded?: boolean;
 }
 
 export interface WhatIfRow {
@@ -254,6 +257,10 @@ export interface WhatIfRow {
   ansPct: number;
   occupancyPct: number;
   passedTargets: boolean;
+  replicationsVerified?: number;
+  seedBaseUsed?: number;
+  monotonicityFlagged?: boolean;
+  monotonicityNote?: string;
 }
 
 export interface HeadcountAssumptions {
@@ -266,16 +273,75 @@ export interface HeadcountAssumptions {
   hcBeforeShrinkage: number;
   nonSimulatedShrinkagePct: number;
   formulaText: string;
+  edgeEffectHandling: EdgeEffectHandlingSummary;
 }
 
 export interface SimpleModeComparison {
   simpleModeMinSeats: number;
   simpleModePeakFloorSeats: number;
+  simpleModeOccupancyPct: number;
   agentRosteredPerDay: number;
   agentPeakFloorSeats: number;
   deltaDailyShifts: number;
   deltaFloorSeats: number;
   eligibleStartsCount: number | null;
+}
+
+export interface OccupancyBreakdown {
+  agentFloorOccupancyPct: number;
+  agentTalkOnlyOccupancyPct: number;
+  agentGrossTalkPct: number;
+  agentGrossWorkPct: number;
+  simpleModeOccupancyPct: number | null;
+  deltaFloorOccVsSimplePts: number | null;
+  deltaTalkOccVsSimplePts: number | null;
+  deltaGrossOccVsSimplePts: number | null;
+  acwFloorOccPts: number;
+  grossHoursMean: number;
+  floorStaffedHoursMean: number;
+  handledHoursMean: number;
+  acwHoursMean: number;
+  availableHoursMean: number;
+  unavailableHoursMean: number;
+  breakHoursMean: number;
+  lunchHoursMean: number;
+  meetingHoursMean: number;
+  trainingHoursMean: number;
+  breakPctOfGross: number;
+  lunchPctOfGross: number;
+  auxPctOfGross: number;
+  acwPctOfGross: number;
+  talkPctOfGross: number;
+  idlePctOfGross: number;
+  unavailPctOfGross: number;
+  summaryText: string;
+}
+
+export interface StartRestrictionCost {
+  isSameAs2hRoster: boolean;
+  activeModeLabel: string;
+  twoHourFloorSeats: number;
+  twoHourAgentsPerDay: number;
+  twoHourHeadcountExact: number;
+  twoHourHeadcountCeil: number;
+  twoHourOccupancyPct: number;
+  extraFloorSeatsVs2h: number;
+  extraAgentsPerDayVs2h: number;
+  extraHeadcountExactVs2h: number;
+  extraHeadcountCeilVs2h: number;
+  summaryText: string;
+}
+
+export interface MinimalityVerification {
+  confirmedMinimum: boolean;
+  verifiedAtReps: number;
+  initialBestPool: number;
+  acceptedPool: number;
+  reducedBy: number;
+  poolMinus1Tested: number | null;
+  poolMinus1Passed: boolean | null;
+  poolMinus2Tested: number | null;
+  poolMinus2Passed: boolean | null;
 }
 
 export interface AgentSimEvaluation {
@@ -286,7 +352,10 @@ export interface AgentSimEvaluation {
   requiredHeadcountCeil: number;
   shrinkage: ShrinkageSummary;
   headcountAssumptions: HeadcountAssumptions;
+  occupancyBreakdown?: OccupancyBreakdown;
   simpleModeComparison?: SimpleModeComparison;
+  startRestrictionCost?: StartRestrictionCost;
+  minimalityVerification?: MinimalityVerification;
   roster: AgentRosterResult;
   passed: boolean;
   occupancyCapPassed: boolean;
@@ -1646,6 +1715,7 @@ function simulateAgentReplication(
   const slotHandledSec = new Float64Array(totalSlots);
   const slotAcwSec = new Float64Array(totalSlots);
   const slotAvailableSec = new Float64Array(totalSlots);
+  const slotUnavailableSec = new Float64Array(totalSlots);
 
   const addSegTime = (blockWi: number, aIdx: number, t1: number, t2: number, kind: 'H' | 'ACW' | 'V' | 'U') => {
     if (t2 <= t1 + 1e-12) return;
@@ -1679,6 +1749,7 @@ function simulateAgentReplication(
           if (kind === 'H') slotHandledSec[off + sIdx] += segDur;
           else if (kind === 'ACW') slotAcwSec[off + sIdx] += segDur;
           else if (kind === 'V') slotAvailableSec[off + sIdx] += segDur;
+          else slotUnavailableSec[off + sIdx] += segDur;
         }
         sCur = segEnd;
         sIdx++;
@@ -1976,6 +2047,10 @@ function simulateAgentReplication(
     }
   }
 
+  const edgeTrim = compute247EdgeTrim(demand.windows, cfg.slotMinutes);
+  const useEdgeTrim = edgeTrim.info.applied;
+  const edgeMask = edgeTrim.mask;
+
   let offered = 0;
   let answered = 0;
   let abandoned = 0;
@@ -1988,32 +2063,41 @@ function simulateAgentReplication(
     const gSlot = winSlotOffset[calls.windowIdx[c]] + calls.slotIdx[c];
     const w = calls.waitTime[c];
     const oc = calls.outcome[c];
-    offered++;
-    sumWaitAll += w;
+    const inHeadline = !useEdgeTrim || !edgeMask[gSlot];
+    if (inHeadline) {
+      offered++;
+      sumWaitAll += w;
+    }
     if (oc === OUTCOME_ANSWERED_IN_SLA || oc === OUTCOME_ANSWERED_LATE) {
-      answered++;
       slotAnswered[gSlot]++;
-      sumWaitAnswered += w;
       slotAsaSum[gSlot] += w;
       slotAsaCount[gSlot]++;
       slotSlaDenom[gSlot]++;
       if (oc === OUTCOME_ANSWERED_IN_SLA) {
-        inSla++;
         slotInSla[gSlot]++;
       }
+      if (inHeadline) {
+        answered++;
+        sumWaitAnswered += w;
+        if (oc === OUTCOME_ANSWERED_IN_SLA) inSla++;
+      }
     } else {
-      abandoned++;
       if (includeAbandInAsa) {
         slotAsaSum[gSlot] += w;
         slotAsaCount[gSlot]++;
       }
       if (slaDenomMode === 'answered_plus_abandoned_after_T') {
         if (oc !== OUTCOME_ABANDONED_SHORT && w > T) {
-          abandonedAfterT++;
           slotSlaDenom[gSlot]++;
         }
       } else {
         slotSlaDenom[gSlot]++;
+      }
+      if (inHeadline) {
+        abandoned++;
+        if (slaDenomMode === 'answered_plus_abandoned_after_T' && oc !== OUTCOME_ABANDONED_SHORT && w > T) {
+          abandonedAfterT++;
+        }
       }
     }
   }
@@ -2031,13 +2115,30 @@ function simulateAgentReplication(
     const v = agentDayAvail[i];
     const u = agentDayUnavail[i];
     const f = agentDayFloorStaffed[i];
-    handledSec += h;
-    acwSec += acw;
-    availableSec += v;
-    unavailableSec += u;
-    floorStaffedSec += f;
+    if (!useEdgeTrim) {
+      handledSec += h;
+      acwSec += acw;
+      availableSec += v;
+      unavailableSec += u;
+      floorStaffedSec += f;
+    }
     const err = Math.abs(h + acw + v + u - f);
     if (err > conservationErrMax) conservationErrMax = err;
+  }
+
+  if (useEdgeTrim) {
+    for (let gSlot = 0; gSlot < totalSlots; gSlot++) {
+      if (edgeMask[gSlot]) continue;
+      const h = slotHandledSec[gSlot];
+      const acw = slotAcwSec[gSlot];
+      const v = slotAvailableSec[gSlot];
+      const u = slotUnavailableSec[gSlot];
+      handledSec += h;
+      acwSec += acw;
+      availableSec += v;
+      unavailableSec += u;
+      floorStaffedSec += h + acw + v + u;
+    }
   }
 
   let breakSec = 0;
@@ -2266,6 +2367,7 @@ export function evaluateAgentScenario(
   });
 
   // Compute interval table + gap vs uploaded rostered headcount
+  const edgeTrim = compute247EdgeTrim(demand.windows, cfg.slotMinutes);
   const byInterval: AgentIntervalGapRow[] = [];
   let gSlot = 0;
   let sumReqHc = 0;
@@ -2280,6 +2382,7 @@ export function evaluateAgentScenario(
     const dayRostered = roster.rosteredAgentsByWindow[wi] ?? roster.agentCount;
     for (let s = 0; s < w.slotCount; s++) {
       const idx = gSlot++;
+      const isEdgeExcluded = edgeTrim.info.applied && edgeTrim.mask[idx] === 1;
       const slaM =
         repOuts.reduce((a, o) => a + (o.slotSlaDenom[idx] > 0 ? (o.slotInSla[idx] / o.slotSlaDenom[idx]) * 100 : 100), 0) /
         actualReps;
@@ -2325,6 +2428,7 @@ export function evaluateAgentScenario(
         ansPct: ansM,
         occupancyPct: occM,
         breakAuxSeats: Math.max(0, dayRostered - floorSeats),
+        edgeExcluded: isEdgeExcluded,
       });
     }
   }
@@ -2377,6 +2481,7 @@ export function evaluateAgentScenario(
     hcBeforeShrinkage,
     nonSimulatedShrinkagePct: shrinkage.totalPct,
     formulaText,
+    edgeEffectHandling: edgeTrim.info,
   };
 
   // What-If Sensitivity Table
@@ -2419,6 +2524,9 @@ export function evaluateAgentScenario(
           ansPct: overall.ansPct.mean,
           occupancyPct: overall.occupancyPct.mean,
           passedTargets: passed,
+          replicationsVerified: actualReps,
+          seedBaseUsed: seedBase,
+          monotonicityFlagged: false,
         });
         continue;
       }
@@ -2442,11 +2550,14 @@ export function evaluateAgentScenario(
           ansPct: overall.ansPct.mean,
           occupancyPct: overall.occupancyPct.mean,
           passedTargets: passed,
+          replicationsVerified: actualReps,
+          seedBaseUsed: seedBase,
+          monotonicityFlagged: false,
         });
         continue;
       }
 
-      // Scale demand and find minimum passing pool (warm-started from baseline when monotone)
+      // Scale demand and find minimum passing pool with same CRN seedBase and full replication verification
       const shockedDemand: ProcessedDemand = {
         ...demand,
         totalWorkloadSeconds: demand.totalWorkloadSeconds * sc.volF * sc.ahtF,
@@ -2460,13 +2571,15 @@ export function evaluateAgentScenario(
       };
       const shockedCfg = cloneConfig(cfg);
       shockedCfg.agentSim.shrinkage.annualLeavePct += sc.shrAdd;
-      shockedCfg.agentSim.replications = Math.min(20, cfg.agentSim.replications);
+      // Full baseline replication count (no 20-rep cap) & exact same CRN seedBase
+      shockedCfg.agentSim.replications = actualReps;
 
-      // If baseline itself is structurally unreachable (e.g. uncovered shift hours), skip redundant search
-      const warmHint = sc.volF >= 1 && sc.ahtF >= 1 && sc.shrAdd >= 0 ? seatsOrPoolSize : undefined;
-      const res = reachCheck.infeasibleReason
+      const isMonotoneShock = sc.volF >= 1 && sc.ahtF >= 1 && sc.shrAdd >= 0;
+      const warmHint = isMonotoneShock ? seatsOrPoolSize : undefined;
+      let res = reachCheck.infeasibleReason
         ? evaluateAgentScenario(shockedDemand, seatsOrPoolSize, shockedCfg, {
-            replications: shockedCfg.agentSim.replications,
+            replications: actualReps,
+            seedBase,
             includeWhatIf: false,
             stageLabel: `What-If: ${sc.label}`,
             onProgress: options?.onProgress,
@@ -2474,6 +2587,7 @@ export function evaluateAgentScenario(
           })
         : runAgentPoolSearch(shockedDemand, shockedCfg, {
             includeWhatIf: false,
+            seedBase,
             stageLabel: `What-If: ${sc.label}`,
             startPoolHint: warmHint,
             maxNoGainSteps: 5,
@@ -2484,6 +2598,69 @@ export function evaluateAgentScenario(
       if (res.cancelled) {
         cancelled = true;
         break;
+      }
+
+      let monotonicityFlagged = false;
+      let monotonicityNote: string | undefined;
+      let verifiedReps = actualReps;
+
+      // Enforce monotonicity when Volume/AHT/Shrinkage shocks are non-decreasing
+      if (
+        isMonotoneShock &&
+        !reachCheck.infeasibleReason &&
+        (res.requiredHeadcountExact < requiredHeadcountExact - 1e-9 ||
+          res.requiredHeadcountCeil < requiredHeadcountCeil ||
+          res.seatsOrPoolSize < seatsOrPoolSize)
+      ) {
+        monotonicityFlagged = true;
+        const initialHcStr = res.requiredHeadcountExact.toFixed(2);
+        const initialPool = res.seatsOrPoolSize;
+        const retryReps = Math.min(200, Math.max(actualReps * 2, cfg.sim.rFinal, 30));
+        const retryCfg = cloneConfig(shockedCfg);
+        retryCfg.agentSim.replications = retryReps;
+        retryCfg.sim.rSearch = Math.min(retryReps, Math.max(cfg.sim.rSearch * 2, retryReps));
+
+        let retryRes = runAgentPoolSearch(shockedDemand, retryCfg, {
+          includeWhatIf: false,
+          seedBase,
+          minPoolSize: seatsOrPoolSize,
+          startPoolHint: seatsOrPoolSize,
+          stageLabel: `What-If Retry (${retryReps}r): ${sc.label}`,
+          maxNoGainSteps: 5,
+          onProgress: options?.onProgress,
+          shouldCancel: options?.shouldCancel,
+        });
+        if (retryRes.cancelled) {
+          cancelled = true;
+          break;
+        }
+
+        // If HC exact/ceil is still strictly lower despite pool >= baseline (e.g. subtle floor rounding), step pool up
+        let clampPool = retryRes.seatsOrPoolSize;
+        while (
+          !retryRes.cancelled &&
+          clampPool < retryCfg.seats.maxSeatsCap &&
+          (retryRes.requiredHeadcountExact < requiredHeadcountExact - 1e-9 ||
+            retryRes.requiredHeadcountCeil < requiredHeadcountCeil ||
+            !retryRes.passed)
+        ) {
+          clampPool++;
+          retryRes = evaluateAgentScenario(shockedDemand, clampPool, retryCfg, {
+            replications: retryReps,
+            seedBase,
+            includeWhatIf: false,
+            stageLabel: `What-If Monotone Guard (${retryReps}r): ${sc.label}`,
+            onProgress: options?.onProgress,
+            shouldCancel: options?.shouldCancel,
+          });
+        }
+        res = retryRes;
+        verifiedReps = retryReps;
+        monotonicityNote = `Monte Carlo noise initially gave pool ${initialPool} (HC ${initialHcStr} < baseline ${requiredHeadcountExact.toFixed(
+          2
+        )}); re-searched at ${retryReps} reps with floor >= baseline -> pool ${res.seatsOrPoolSize} (HC ${res.requiredHeadcountExact.toFixed(
+          2
+        )}).`;
       }
 
       whatIfRows.push({
@@ -2501,9 +2678,66 @@ export function evaluateAgentScenario(
         ansPct: res.overall.ansPct.mean,
         occupancyPct: res.overall.occupancyPct.mean,
         passedTargets: res.passed,
+        replicationsVerified: verifiedReps,
+        seedBaseUsed: seedBase,
+        monotonicityFlagged,
+        monotonicityNote,
       });
     }
   }
+
+  const grossHoursMean = overall.grossShiftSec.mean / 3600;
+  const floorStaffedHoursMean = overall.floorStaffedSec.mean / 3600;
+  const handledHoursMean = overall.handledSec.mean / 3600;
+  const acwHoursMean = overall.acwSec.mean / 3600;
+  const availableHoursMean = overall.availableSec.mean / 3600;
+  const unavailableHoursMean = overall.unavailableSec.mean / 3600;
+  const breakHoursMean = overall.breakSec.mean / 3600;
+  const lunchHoursMean = overall.lunchSec.mean / 3600;
+  const meetingHoursMean = overall.meetingSec.mean / 3600;
+  const trainingHoursMean = overall.trainingSec.mean / 3600;
+  const denomWorkIdle = handledHoursMean + acwHoursMean + availableHoursMean;
+  const agentFloorOccupancyPct = overall.occupancyPct.mean;
+  const agentTalkOnlyOccupancyPct = denomWorkIdle > 0 ? (handledHoursMean / denomWorkIdle) * 100 : 0;
+  const agentGrossTalkPct = grossHoursMean > 0 ? (handledHoursMean / grossHoursMean) * 100 : 0;
+  const agentGrossWorkPct = grossHoursMean > 0 ? ((handledHoursMean + acwHoursMean) / grossHoursMean) * 100 : 0;
+  const pctG = (h: number) => (grossHoursMean > 0 ? (h / grossHoursMean) * 100 : 0);
+
+  const occupancyBreakdown: OccupancyBreakdown = {
+    agentFloorOccupancyPct,
+    agentTalkOnlyOccupancyPct,
+    agentGrossTalkPct,
+    agentGrossWorkPct,
+    simpleModeOccupancyPct: null,
+    deltaFloorOccVsSimplePts: null,
+    deltaTalkOccVsSimplePts: null,
+    deltaGrossOccVsSimplePts: null,
+    acwFloorOccPts: agentFloorOccupancyPct - agentTalkOnlyOccupancyPct,
+    grossHoursMean,
+    floorStaffedHoursMean,
+    handledHoursMean,
+    acwHoursMean,
+    availableHoursMean,
+    unavailableHoursMean,
+    breakHoursMean,
+    lunchHoursMean,
+    meetingHoursMean,
+    trainingHoursMean,
+    breakPctOfGross: pctG(breakHoursMean),
+    lunchPctOfGross: pctG(lunchHoursMean),
+    auxPctOfGross: pctG(meetingHoursMean + trainingHoursMean),
+    acwPctOfGross: pctG(acwHoursMean),
+    talkPctOfGross: pctG(handledHoursMean),
+    idlePctOfGross: pctG(availableHoursMean),
+    unavailPctOfGross: pctG(unavailableHoursMean),
+    summaryText: `Talk ${pctG(handledHoursMean).toFixed(1)}% + ACW ${pctG(acwHoursMean).toFixed(1)}% + Idle ${pctG(
+      availableHoursMean
+    ).toFixed(1)}% + Unavail ${pctG(unavailableHoursMean).toFixed(1)}% + Breaks ${pctG(breakHoursMean).toFixed(
+      1
+    )}% + Lunch ${pctG(lunchHoursMean).toFixed(1)}% + Meetings/Train ${pctG(
+      meetingHoursMean + trainingHoursMean
+    ).toFixed(1)}% = 100% gross paid hours.`,
+  };
 
   const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
   return {
@@ -2514,6 +2748,7 @@ export function evaluateAgentScenario(
     requiredHeadcountCeil,
     shrinkage,
     headcountAssumptions,
+    occupancyBreakdown,
     roster,
     passed,
     occupancyCapPassed,
@@ -2673,6 +2908,9 @@ export function runAgentPoolSearch(
     overrideCoverageByWindow?: number[][];
     uploadedRosteredHeadcount?: Array<Array<number | null>>;
     includeWhatIf?: boolean;
+    skipReferenceComparisons?: boolean;
+    seedBase?: number;
+    minPoolSize?: number;
     stageLabel?: string;
     startPoolHint?: number;
     maxNoGainSteps?: number;
@@ -2680,8 +2918,11 @@ export function runAgentPoolSearch(
     shouldCancel?: () => boolean;
   }
 ): AgentSimEvaluation {
+  const seedBase = options?.seedBase ?? cfg.agentSim.seed + cfg.sim.finalSeedBase;
+
   if (options?.overrideCoverageByWindow) {
     return evaluateAgentScenario(demand, 0, cfg, {
+      seedBase,
       overrideCoverageByWindow: options.overrideCoverageByWindow,
       uploadedRosteredHeadcount: options.uploadedRosteredHeadcount,
       includeWhatIf: options.includeWhatIf,
@@ -2703,12 +2944,15 @@ export function runAgentPoolSearch(
     const workDaysPerWeek = Math.max(1, 7 - cfg.agentSim.weeklyPattern.daysOffPerAgent);
     n = Math.ceil((n * 7) / workDaysPerWeek);
   }
+  const minAllowedPool = Math.max(1, floorLb, options?.minPoolSize ?? 1);
+  if (minAllowedPool > n) n = minAllowedPool;
   if (options?.startPoolHint && options.startPoolHint > n) {
     n = options.startPoolHint;
   }
 
   const cap = cfg.seats.maxSeatsCap;
-  const searchReps = Math.min(cfg.sim.rSearch, cfg.agentSim.replications);
+  const fullReps = Math.max(1, cfg.agentSim.replications);
+  const searchReps = Math.min(cfg.sim.rSearch, fullReps);
   const stagePrefix = options?.stageLabel ? `${options.stageLabel} · ` : '';
 
   // Fast reachability pre-check to prevent futile climbing on uncovered hours
@@ -2716,6 +2960,7 @@ export function runAgentPoolSearch(
   if (reach.infeasibleReason) {
     const diag = evaluateAgentScenario(demand, Math.min(n, cap), cfg, {
       replications: searchReps,
+      seedBase,
       uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
       includeWhatIf: options?.includeWhatIf,
       stageLabel: `${stagePrefix}Diagnostic`,
@@ -2740,6 +2985,7 @@ export function runAgentPoolSearch(
     if (options?.shouldCancel?.()) {
       return evaluateAgentScenario(demand, bestFailedSeats, cfg, {
         replications: 1,
+        seedBase,
         includeWhatIf: false,
         stageLabel: `${stagePrefix}Cancelled`,
         shouldCancel: options?.shouldCancel,
@@ -2747,6 +2993,7 @@ export function runAgentPoolSearch(
     }
     const ev = evaluateAgentScenario(demand, cur, cfg, {
       replications: searchReps,
+      seedBase,
       includeWhatIf: false,
       stageLabel: `${stagePrefix}Search`,
       onProgress: options?.onProgress,
@@ -2774,7 +3021,8 @@ export function runAgentPoolSearch(
 
   if (passing < 0) {
     const bestDiag = evaluateAgentScenario(demand, bestFailedSeats, cfg, {
-      replications: cfg.agentSim.replications,
+      replications: fullReps,
+      seedBase,
       uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
       includeWhatIf: options?.includeWhatIf,
       stageLabel: `${stagePrefix}Final (Unmet)`,
@@ -2790,10 +3038,11 @@ export function runAgentPoolSearch(
   }
 
   let best = passing;
-  for (let cand = passing - 1; cand >= 1; cand--) {
+  for (let cand = passing - 1; cand >= minAllowedPool; cand--) {
     if (options?.shouldCancel?.()) break;
     const ev = evaluateAgentScenario(demand, cand, cfg, {
       replications: searchReps,
+      seedBase,
       includeWhatIf: false,
       stageLabel: `${stagePrefix}Descend`,
       onProgress: options?.onProgress,
@@ -2804,34 +3053,225 @@ export function runAgentPoolSearch(
     else break;
   }
 
-  const finalEval = evaluateAgentScenario(demand, best, cfg, {
-    replications: cfg.agentSim.replications,
+  // Verify chosen pool with FULL replication count and same seedBase; step up if full-rep verification fails
+  let verifiedEval = evaluateAgentScenario(demand, best, cfg, {
+    replications: fullReps,
+    seedBase,
     uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
-    includeWhatIf: options?.includeWhatIf,
-    stageLabel: `${stagePrefix}Final`,
+    includeWhatIf: false,
+    stageLabel: `${stagePrefix}Verify Full (${fullReps}r)`,
     onProgress: options?.onProgress,
     shouldCancel: options?.shouldCancel,
   });
 
-  if (cfg.agentSim.staffingInputType === 'auto_eligible' && options?.includeWhatIf && !finalEval.cancelled) {
+  while (!verifiedEval.passed && !verifiedEval.cancelled && best < cap) {
+    best++;
+    verifiedEval = evaluateAgentScenario(demand, best, cfg, {
+      replications: fullReps,
+      seedBase,
+      uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
+      includeWhatIf: false,
+      stageLabel: `${stagePrefix}Verify Step-Up (${fullReps}r)`,
+      onProgress: options?.onProgress,
+      shouldCancel: options?.shouldCancel,
+    });
+  }
+
+  // Non-minimal baseline check: always test pool-1 and pool-2 at full reps with the same seedBase
+  const initialBestPool = best;
+  let lastM1Tested: number | null = null;
+  let lastM1Passed: boolean | null = null;
+  let lastM2Tested: number | null = null;
+  let lastM2Passed: boolean | null = null;
+
+  while (verifiedEval.passed && !verifiedEval.cancelled && best > minAllowedPool) {
+    const cand1 = best - 1;
+    lastM1Tested = cand1;
+    const ev1 = evaluateAgentScenario(demand, cand1, cfg, {
+      replications: fullReps,
+      seedBase,
+      includeWhatIf: false,
+      stageLabel: `${stagePrefix}Min-Check (pool-1=${cand1})`,
+      onProgress: options?.onProgress,
+      shouldCancel: options?.shouldCancel,
+    });
+    lastM1Passed = ev1.passed;
+
+    const cand2 = best - 2;
+    let ev2: AgentSimEvaluation | null = null;
+    if (cand2 >= minAllowedPool && !ev1.cancelled) {
+      lastM2Tested = cand2;
+      ev2 = evaluateAgentScenario(demand, cand2, cfg, {
+        replications: fullReps,
+        seedBase,
+        includeWhatIf: false,
+        stageLabel: `${stagePrefix}Min-Check (pool-2=${cand2})`,
+        onProgress: options?.onProgress,
+        shouldCancel: options?.shouldCancel,
+      });
+      lastM2Passed = ev2.passed;
+    } else {
+      lastM2Tested = null;
+      lastM2Passed = null;
+    }
+
+    if (ev2 && ev2.passed) {
+      best = cand2;
+      verifiedEval = ev2;
+      continue;
+    }
+    if (ev1.passed) {
+      best = cand1;
+      verifiedEval = ev1;
+      continue;
+    }
+    break;
+  }
+
+  const minimalityVerification: MinimalityVerification = {
+    confirmedMinimum:
+      verifiedEval.passed &&
+      (lastM1Passed === null || lastM1Passed === false) &&
+      (lastM2Passed === null || lastM2Passed === false),
+    verifiedAtReps: fullReps,
+    initialBestPool,
+    acceptedPool: best,
+    reducedBy: initialBestPool - best,
+    poolMinus1Tested: lastM1Tested,
+    poolMinus1Passed: lastM1Passed,
+    poolMinus2Tested: lastM2Tested,
+    poolMinus2Passed: lastM2Passed,
+  };
+
+  const finalEval = options?.includeWhatIf && !verifiedEval.cancelled
+    ? evaluateAgentScenario(demand, best, cfg, {
+        replications: fullReps,
+        seedBase,
+        uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
+        includeWhatIf: true,
+        stageLabel: `${stagePrefix}Final`,
+        onProgress: options?.onProgress,
+        shouldCancel: options?.shouldCancel,
+      })
+    : verifiedEval;
+
+  finalEval.minimalityVerification = minimalityVerification;
+
+  if (options?.includeWhatIf && !options?.skipReferenceComparisons && !finalEval.cancelled) {
+    // 1. Simple-mode reference for floor/occupancy comparison
     const simpleCfg = cloneConfig(cfg);
     simpleCfg.agentSim.applyEligibleStartsToSimpleMode = false;
     simpleCfg.sim.rSearch = Math.min(8, cfg.sim.rSearch);
     simpleCfg.sim.rFinal = Math.min(12, cfg.sim.rFinal);
     const simpleRes = runMinimumSeatSearch(demand, simpleCfg, undefined, options?.shouldCancel);
-    if (simpleRes.acceptedSeats !== null) {
-      const simplePeak = simpleRes.finalCase
-        ? Math.max(0, ...simpleRes.finalCase.roster.coverageByWindow.flat())
-        : simpleRes.acceptedSeats;
+    if (simpleRes.acceptedSeats !== null && simpleRes.finalCase) {
+      const simplePeak = Math.max(0, ...simpleRes.finalCase.roster.coverageByWindow.flat());
+      const simpleOcc = simpleRes.finalCase.overall.occupancyPct.mean;
       finalEval.simpleModeComparison = {
         simpleModeMinSeats: simpleRes.acceptedSeats,
         simpleModePeakFloorSeats: simplePeak,
+        simpleModeOccupancyPct: simpleOcc,
         agentRosteredPerDay: finalEval.rosteredAgentsPerDay,
         agentPeakFloorSeats: finalEval.requiredFloorSeats,
         deltaDailyShifts: finalEval.rosteredAgentsPerDay - simpleRes.acceptedSeats,
         deltaFloorSeats: finalEval.requiredFloorSeats - simpleRes.acceptedSeats,
         eligibleStartsCount: cfg.agentSim.eligibleStartsEnabled ? cfg.agentSim.eligibleStartIntervals.length : null,
       };
+      if (finalEval.occupancyBreakdown) {
+        const ob = finalEval.occupancyBreakdown;
+        ob.simpleModeOccupancyPct = simpleOcc;
+        ob.deltaFloorOccVsSimplePts = ob.agentFloorOccupancyPct - simpleOcc;
+        ob.deltaTalkOccVsSimplePts = ob.agentTalkOnlyOccupancyPct - simpleOcc;
+        ob.deltaGrossOccVsSimplePts = ob.agentGrossTalkPct - simpleOcc;
+        const shapePts = ob.agentTalkOnlyOccupancyPct - simpleOcc;
+        ob.summaryText = `Floor Occ ${ob.agentFloorOccupancyPct.toFixed(1)}% vs Simple ${simpleOcc.toFixed(
+          1
+        )}% (${(ob.agentFloorOccupancyPct - simpleOcc) >= 0 ? '+' : ''}${(ob.agentFloorOccupancyPct - simpleOcc).toFixed(
+          1
+        )} pts): Coverage shape/shift overhang ${(shapePts >= 0 ? '+' : '')}${shapePts.toFixed(1)} pts on floor, ACW +${ob.acwFloorOccPts.toFixed(
+          1
+        )} pts on floor; Gross shift time goes ${ob.breakPctOfGross.toFixed(1)}% to breaks, ${ob.lunchPctOfGross.toFixed(
+          1
+        )}% to lunch, ${ob.auxPctOfGross.toFixed(1)}% to meetings/training (${ob.agentGrossTalkPct.toFixed(1)}% pure talk of gross).`;
+      }
+    }
+
+    // 2. Cost of restricting shift starts vs standard 2-hour auto-roster (in headcount)
+    const default2h = ['00:00', '02:00', '04:00', '06:00', '08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00', '22:00'];
+    const curEligSorted = Array.from(new Set(cfg.agentSim.eligibleStartIntervals)).sort();
+    const isSameAs2hRoster =
+      cfg.agentSim.staffingInputType === 'auto_eligible' &&
+      cfg.agentSim.eligibleStartsEnabled &&
+      JSON.stringify(curEligSorted) === JSON.stringify(default2h);
+
+    const activeModeLabel =
+      cfg.agentSim.staffingInputType === 'auto_eligible'
+        ? cfg.agentSim.eligibleStartsEnabled
+          ? `Auto-Eligible (${cfg.agentSim.eligibleStartIntervals.length} starts)`
+          : 'Auto-Eligible (Unrestricted)'
+        : cfg.agentSim.staffingInputType === 'template_search'
+          ? `Shift Templates (${cfg.agentSim.shiftTemplates.length} fixed starts)`
+          : 'Per-Interval Curve';
+
+    if (isSameAs2hRoster) {
+      finalEval.startRestrictionCost = {
+        isSameAs2hRoster: true,
+        activeModeLabel,
+        twoHourFloorSeats: finalEval.requiredFloorSeats,
+        twoHourAgentsPerDay: finalEval.rosteredAgentsPerDay,
+        twoHourHeadcountExact: finalEval.requiredHeadcountExact,
+        twoHourHeadcountCeil: finalEval.requiredHeadcountCeil,
+        twoHourOccupancyPct: finalEval.overall.occupancyPct.mean,
+        extraFloorSeatsVs2h: 0,
+        extraAgentsPerDayVs2h: 0,
+        extraHeadcountExactVs2h: 0,
+        extraHeadcountCeilVs2h: 0,
+        summaryText: 'Active roster uses the baseline 2-hour start grid (0 extra headcount from start-time restriction).',
+      };
+    } else if (cfg.agentSim.staffingInputType === 'auto_eligible' || cfg.agentSim.staffingInputType === 'template_search') {
+      const ref2hCfg = cloneConfig(cfg);
+      ref2hCfg.agentSim.staffingInputType = 'auto_eligible';
+      ref2hCfg.agentSim.eligibleStartsEnabled = true;
+      ref2hCfg.agentSim.eligibleStartIntervals = [...default2h];
+      if (cfg.agentSim.staffingInputType === 'template_search' && cfg.agentSim.shiftTemplates.length > 0) {
+        ref2hCfg.agentSim.autoShiftTemplate = { ...cfg.agentSim.shiftTemplates[0] };
+      }
+      ref2hCfg.agentSim.replications = Math.min(12, fullReps);
+      ref2hCfg.sim.rSearch = Math.min(6, ref2hCfg.agentSim.replications);
+
+      const ref2h = runAgentPoolSearch(demand, ref2hCfg, {
+        includeWhatIf: false,
+        skipReferenceComparisons: true,
+        seedBase,
+        stageLabel: `${stagePrefix}2h Roster Ref`,
+        shouldCancel: options?.shouldCancel,
+      });
+      if (!ref2h.cancelled && !ref2h.infeasibleReason && ref2h.passed) {
+        const extraFloor = finalEval.requiredFloorSeats - ref2h.requiredFloorSeats;
+        const extraAg = finalEval.rosteredAgentsPerDay - ref2h.rosteredAgentsPerDay;
+        const extraHcExact = finalEval.requiredHeadcountExact - ref2h.requiredHeadcountExact;
+        const extraHcCeil = finalEval.requiredHeadcountCeil - ref2h.requiredHeadcountCeil;
+        finalEval.startRestrictionCost = {
+          isSameAs2hRoster: false,
+          activeModeLabel,
+          twoHourFloorSeats: ref2h.requiredFloorSeats,
+          twoHourAgentsPerDay: ref2h.rosteredAgentsPerDay,
+          twoHourHeadcountExact: ref2h.requiredHeadcountExact,
+          twoHourHeadcountCeil: ref2h.requiredHeadcountCeil,
+          twoHourOccupancyPct: ref2h.overall.occupancyPct.mean,
+          extraFloorSeatsVs2h: extraFloor,
+          extraAgentsPerDayVs2h: extraAg,
+          extraHeadcountExactVs2h: extraHcExact,
+          extraHeadcountCeilVs2h: extraHcCeil,
+          summaryText: `${activeModeLabel} requires ${finalEval.requiredHeadcountCeil} HC (${finalEval.requiredHeadcountExact.toFixed(
+            2
+          )} exact) vs ${ref2h.requiredHeadcountCeil} HC (${ref2h.requiredHeadcountExact.toFixed(
+            2
+          )} exact) on the 2-hour roster -> ${extraHcCeil >= 0 ? '+' : ''}${extraHcCeil} HC (${
+            extraHcExact >= 0 ? '+' : ''
+          }${extraHcExact.toFixed(2)} exact, ${extraAg >= 0 ? '+' : ''}${extraAg} agents/day).`,
+        };
+      }
     }
   }
 
