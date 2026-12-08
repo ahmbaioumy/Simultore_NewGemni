@@ -21,6 +21,7 @@ import {
 import { studentTQuantile } from './erlang';
 import {
   buildGreedyRoster,
+  computeContiguous247Flags,
   computeMinFloorSeatsLowerBound,
   getEligibleStartModMinSet,
   parseEligibleIntervalsCsv,
@@ -37,6 +38,7 @@ import {
   OUTCOME_ANSWERED_LATE,
   OUTCOME_PENDING,
   generateReplicationCalls,
+  runMinimumSeatSearch,
 } from './simulator';
 
 const EV_SERVICE_END = 0;
@@ -69,11 +71,51 @@ export function computeShrinkageSummary(s: ShrinkageBreakdownConfig): ShrinkageS
   };
 }
 
-// Exact formula: required headcount = floorSeats / (1 - shrinkageFraction)
+export function computeEffectiveShrinkageSummary(cfg: AppConfig): ShrinkageSummary {
+  const ac = cfg.agentSim;
+  const activeTemplates =
+    ac.staffingInputType === 'auto_eligible'
+      ? [ac.autoShiftTemplate || ac.shiftTemplates[0]].filter(Boolean)
+      : ac.shiftTemplates;
+  const simMeetingAux = activeTemplates.some((t) => t.scheduledAuxMin > 0 && t.auxType === 'meeting');
+  const effectiveBreakdown: ShrinkageBreakdownConfig = {
+    ...ac.shrinkage,
+    meetingsPct: simMeetingAux ? 0 : ac.shrinkage.meetingsPct,
+  };
+  return computeShrinkageSummary(effectiveBreakdown);
+}
+
+// Exact formula: required headcount = basisSeats / (1 - shrinkageFraction)
 export function computeRequiredHeadcountFlat(floorSeats: number, shrinkageFraction: number): number {
   if (floorSeats <= 0) return 0;
   const denom = Math.max(0.05, 1 - shrinkageFraction);
   return floorSeats / denom;
+}
+
+export function is247Demand(demand: ProcessedDemand, cfg?: AppConfig): boolean {
+  if (!demand || demand.windows.length === 0) return false;
+  const allFullDay = demand.windows.every((w) => w.openMin === 0 && w.closeMin === 1440);
+  if (!allFullDay) return false;
+  if (cfg) {
+    const calAll247 =
+      cfg.calendar.weekdays.length === 7 &&
+      cfg.calendar.weekdays.every(
+        (w) => w.open && parseTimeHHMM(w.openTime) === 0 && parseTimeHHMM(w.closeTime) === 1440
+      );
+    if (calAll247) return true;
+  }
+  const cont = computeContiguous247Flags(demand.windows);
+  if (cont.some((c) => c === 1)) return true;
+  const weekdaysSeen = new Set(demand.windows.map((w) => w.weekday));
+  return weekdaysSeen.size >= 7;
+}
+
+export function apply247AgentDefaults(demand: ProcessedDemand, cfg: AppConfig): AppConfig {
+  if (!is247Demand(demand, cfg)) return cfg;
+  const next = cloneConfig(cfg);
+  next.agentSim.staffingInputType = 'auto_eligible';
+  next.agentSim.eligibleStartsEnabled = true;
+  return next;
 }
 
 export interface ScheduledAuxBlock {
@@ -203,6 +245,7 @@ export interface WhatIfRow {
   ahtFactor: number;
   shrinkagePct: number;
   requiredFloorSeats: number;
+  rosteredAgentsPerDay: number;
   requiredHeadcountExact: number;
   requiredHeadcountCeil: number;
   deltaHeadcount: number;
@@ -213,12 +256,37 @@ export interface WhatIfRow {
   passedTargets: boolean;
 }
 
+export interface HeadcountAssumptions {
+  is247: boolean;
+  shrinkageMode: 'flat_pct' | 'real_offdays';
+  requiredFloorSeats: number;
+  rosteredAgentsPerDay: number;
+  daysOffPerAgent: number;
+  daysOffFactor: number;
+  hcBeforeShrinkage: number;
+  nonSimulatedShrinkagePct: number;
+  formulaText: string;
+}
+
+export interface SimpleModeComparison {
+  simpleModeMinSeats: number;
+  simpleModePeakFloorSeats: number;
+  agentRosteredPerDay: number;
+  agentPeakFloorSeats: number;
+  deltaDailyShifts: number;
+  deltaFloorSeats: number;
+  eligibleStartsCount: number | null;
+}
+
 export interface AgentSimEvaluation {
   seatsOrPoolSize: number;
   requiredFloorSeats: number;
+  rosteredAgentsPerDay: number;
   requiredHeadcountExact: number;
   requiredHeadcountCeil: number;
   shrinkage: ShrinkageSummary;
+  headcountAssumptions: HeadcountAssumptions;
+  simpleModeComparison?: SimpleModeComparison;
   roster: AgentRosterResult;
   passed: boolean;
   occupancyCapPassed: boolean;
@@ -592,7 +660,10 @@ function scheduleAuxInsideShift(
 
   const overlapsPeak = (s: number, e: number): boolean => {
     if (!rules.peakProtectionEnabled || peakEnd <= peakStart) return false;
-    return s < peakEnd && e > peakStart;
+    return (
+      (s < peakEnd && e > peakStart) ||
+      (s < peakEnd + 1440 && e > peakStart + 1440)
+    );
   };
 
   const overlapsExisting = (s: number, e: number, minGap: number): boolean => {
@@ -998,10 +1069,29 @@ export function buildAgentRoster(
 
   const autoTpl = cfg.agentSim.autoShiftTemplate || templates[0];
 
+  const contToNext = computeContiguous247Flags(demand.windows);
+  const demandErlangsByWindow = demand.windows.map((w) =>
+    w.slotVol.map((v, s) => (v * w.slotAht[s]) / slotSec)
+  );
+  const floorCoverageByWindow: number[][] = demand.windows.map((w) => new Array<number>(w.slotCount).fill(0));
+  const winDayBaseSec = demand.windows.map((w) => (isoToDayNum(w.dateStr) - epochDayNum) * 86400);
+
+  const resolveCovSlot = (startWi: number, offsetSlot: number): { wi: number; slot: number } | null => {
+    let curWi = startWi;
+    let rem = offsetSlot;
+    while (curWi < W) {
+      const sc = demand.windows[curWi].slotCount;
+      if (rem < sc) return { wi: curWi, slot: rem };
+      if (!contToNext[curWi]) return null;
+      rem -= sc;
+      curWi++;
+    }
+    return null;
+  };
+
   const assignments: AgentDayAssignment[] = [];
   const floorSegments: AgentFloorSegment[] = [];
-  const floorCoverageByWindow: number[][] = [];
-  const rosteredAgentsByWindow: number[] = [];
+  const rosteredAgentsByWindow: number[] = new Array<number>(W).fill(0);
   const floorAuditErrors: string[] = [];
 
   let noOverlappingBreaks = true;
@@ -1019,30 +1109,42 @@ export function buildAgentRoster(
     ? parseTimeHHMM(cfg.agentSim.breakRules.peakProtectionEndTime)
     : -1;
 
-  for (let wi = 0; wi < W; wi++) {
-    const w = demand.windows[wi];
-    const openDayNum = isoToDayNum(w.dateStr);
-    const dayBaseSec = (openDayNum - epochDayNum) * 86400;
-    const floorCov = new Array<number>(w.slotCount).fill(0);
-    const demandErlangs = w.slotVol.map((v, s) => (v * w.slotAht[s]) / slotSec);
-    let workingToday = 0;
+  const maxAllowedGrossHours = isAutoEligible
+    ? Math.max(D, autoTpl.lengthHours)
+    : Math.max(D, ...templates.map((t) => t.lengthHours));
+  const maxAllowedGrossMin = maxAllowedGrossHours * 60;
 
-    // Precompute shift candidates for this window
-    interface ShiftCandidate {
-      tpl: ShiftTemplateConfig;
-      sMin: number;
-      eMin: number;
-      label: string;
+  const agentPrevEndGlobalMin = new Float64Array(agentCount).fill(-1e12);
+  const agentClockDayMin: Array<Map<number, number>> = Array.from({ length: agentCount }, () => new Map());
+
+  interface ShiftCandidate {
+    tpl: ShiftTemplateConfig;
+    sMin: number;
+    eMin: number;
+    label: string;
+  }
+
+  const winMeta = demand.windows.map((w, wi) => {
+    const openDayNum = isoToDayNum(w.dateStr);
+    const dayBaseSec = winDayBaseSec[wi];
+    const canCrossNext = contToNext[wi] === 1;
+    let spanCloseMin = w.closeMin;
+    let spanEndWi = wi;
+    while (contToNext[spanEndWi]) {
+      spanEndWi++;
+      spanCloseMin += demand.windows[spanEndWi].slotCount * slotMin;
     }
     const winCandidates: ShiftCandidate[] = [];
     if (isAutoEligible) {
       const lenMin = Math.min(Math.round(autoTpl.lengthHours * 60), w.slotCount * slotMin);
       const stepSlots = Math.max(1, cfg.sim.shiftGranularitySlots);
-      const maxStartOffset = Math.max(0, w.closeMin - w.openMin - lenMin);
+      const maxStartOffset = canCrossNext
+        ? Math.max(0, w.closeMin - w.openMin - slotMin)
+        : Math.max(0, w.closeMin - w.openMin - lenMin);
       for (let offMin = 0; offMin <= maxStartOffset; offMin += stepSlots * slotMin) {
         const sMin = w.openMin + offMin;
         const eMin = sMin + lenMin;
-        if (eMin > w.closeMin) continue;
+        if (eMin > spanCloseMin) continue;
         if (eligibleModSet) {
           const modMin = ((sMin % 1440) + 1440) % 1440;
           if (!eligibleModSet.has(modMin)) continue;
@@ -1066,239 +1168,48 @@ export function buildAgentRoster(
         let sMin = parseTimeHHMM(tpl.startTime);
         if (w.closeMin > 1440 && sMin < w.openMin) sMin += 1440;
         if (sMin < w.openMin) sMin = w.openMin;
-        if (sMin + lenMin > w.closeMin) sMin = Math.max(w.openMin, w.closeMin - lenMin);
-        const eMin = Math.min(w.closeMin, sMin + lenMin);
+        if (!canCrossNext && sMin + lenMin > w.closeMin) {
+          sMin = Math.max(w.openMin, w.closeMin - lenMin);
+        } else if (sMin + lenMin > spanCloseMin) {
+          sMin = Math.max(w.openMin, spanCloseMin - lenMin);
+        }
+        const eMin = Math.min(spanCloseMin, sMin + lenMin);
         winCandidates.push({ tpl, sMin, eMin, label: tpl.name });
       }
     }
+    return { w, openDayNum, dayBaseSec, canCrossNext, spanCloseMin, spanEndWi, winCandidates };
+  });
 
-    for (let a = 0; a < agentCount; a++) {
-      const tier = agentTiers[a];
-      const isOffDay = useOffDays && tier.offWeekdays.includes(w.weekday);
-      const isWeekend = cfg.agentSim.weeklyPattern.weekendWeekdays.includes(w.weekday);
+  const assignAgentWindow = (wi: number, a: number) => {
+    const { w, openDayNum, dayBaseSec, spanCloseMin, spanEndWi, winCandidates } = winMeta[wi];
+    const floorCov = floorCoverageByWindow[wi];
+    const tier = agentTiers[a];
+    const isOffDay = useOffDays && tier.offWeekdays.includes(w.weekday);
+    const isWeekend = cfg.agentSim.weeklyPattern.weekendWeekdays.includes(w.weekday);
 
-      if (isOffDay || winCandidates.length === 0) {
-        assignments.push({
-          agentIndex: a,
-          agentLabel: `Agent ${a + 1}`,
-          tierLabel: tier.tierLabel,
-          ahtMultiplier: tier.ahtMultiplier,
-          windowIndex: wi,
-          dateStr: w.dateStr,
-          displayDate: w.displayDate,
-          weekday: w.weekday,
-          weekdayLabel: w.weekdayLabel,
-          isOffDay: true,
-          isWeekend,
-          templateName: isOffDay ? 'OFF DAY' : 'NO ELIGIBLE SHIFT',
-          shiftStartMin: w.openMin,
-          shiftEndMin: w.openMin,
-          startTimeStr: 'OFF',
-          endTimeStr: 'OFF',
-          grossShiftSec: 0,
-          staffedFloorSec: 0,
-          breakSec: 0,
-          lunchSec: 0,
-          meetingSec: 0,
-          trainingSec: 0,
-          breakAuxSec: 0,
-          auxBlocks: [],
-          floorSegments: [],
-        });
-        continue;
-      }
-
-      let pickedCand = winCandidates[0];
-      let pickedFound = false;
-
-      if (floorX > 0) {
-        let minCov = Infinity;
-        let k0 = -1;
-        for (let s = 0; s < w.slotCount; s++) {
-          if (floorCov[s] < minCov - 1e-9) {
-            minCov = floorCov[s];
-            k0 = s;
+    const agentCands = (isOffDay || winCandidates.length === 0)
+      ? []
+      : winCandidates.filter((c) => {
+          const gStart = (openDayNum - epochDayNum) * 1440 + c.sMin;
+          if (gStart < agentPrevEndGlobalMin[a] - 1e-6) return false;
+          const addedByDay = new Map<number, number>();
+          let cur = c.sMin;
+          while (cur < c.eMin - 1e-6) {
+            const clockDay = openDayNum + Math.floor(cur / 1440);
+            const nextMidnight = (Math.floor(cur / 1440) + 1) * 1440;
+            const segEnd = Math.min(c.eMin, nextMidnight);
+            addedByDay.set(clockDay, (addedByDay.get(clockDay) ?? 0) + (segEnd - cur));
+            cur = segEnd;
           }
-        }
-        if (minCov < floorX - 1e-6 && k0 >= 0) {
-          const k0StartMin = w.openMin + k0 * slotMin;
-          const k0EndMin = k0StartMin + slotMin;
-          const covering = winCandidates.filter((c) => c.sMin < k0EndMin && c.eMin > k0StartMin);
-          if (covering.length > 0) {
-            let bestReach = -1;
-            let bestScore = -Infinity;
-            for (const c of covering) {
-              const reach = Math.min(w.closeMin, c.eMin);
-              const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
-              const sSlotEnd = Math.min(w.slotCount, Math.ceil((c.eMin - w.openMin) / slotMin));
-              let score = 0;
-              for (let s = sSlotStart; s < sSlotEnd; s++) score += demandErlangs[s] - floorCov[s];
-              if (reach > bestReach || (reach === bestReach && score > bestScore + 1e-12)) {
-                bestReach = reach;
-                bestScore = score;
-                pickedCand = c;
-                pickedFound = true;
-              }
-            }
-          } else {
-            let bestFloorGain = -Infinity;
-            let bestScore = -Infinity;
-            for (const c of winCandidates) {
-              const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
-              const sSlotEnd = Math.min(w.slotCount, Math.ceil((c.eMin - w.openMin) / slotMin));
-              let gain = 0;
-              let score = 0;
-              for (let s = sSlotStart; s < sSlotEnd; s++) {
-                if (floorCov[s] < floorX) gain += floorX - floorCov[s];
-                score += demandErlangs[s] - floorCov[s];
-              }
-              if (gain > bestFloorGain + 1e-9 || (Math.abs(gain - bestFloorGain) <= 1e-9 && score > bestScore + 1e-12)) {
-                bestFloorGain = gain;
-                bestScore = score;
-                pickedCand = c;
-                pickedFound = true;
-              }
+          for (const [cd, addM] of addedByDay.entries()) {
+            if ((agentClockDayMin[a].get(cd) ?? 0) + addM > maxAllowedGrossMin + 1e-6) {
+              return false;
             }
           }
-        }
-      }
-
-      if (!pickedFound) {
-        let bestScore = -Infinity;
-        for (const c of winCandidates) {
-          const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
-          const sSlotEnd = Math.min(w.slotCount, Math.ceil((c.eMin - w.openMin) / slotMin));
-          let score = 0;
-          for (let s = sSlotStart; s < sSlotEnd; s++) {
-            score += demandErlangs[s] - floorCov[s];
-          }
-          if (score > bestScore + 1e-12) {
-            bestScore = score;
-            pickedCand = c;
-          }
-        }
-      }
-
-      const bestTpl = pickedCand.tpl;
-      const bestStartMin = pickedCand.sMin;
-      const bestEndMin = pickedCand.eMin;
-      const pickedLabel = pickedCand.label;
-
-      if (eligibleModSet) {
-        const modMin = ((bestStartMin % 1440) + 1440) % 1440;
-        if (!eligibleModSet.has(modMin)) {
-          eligibleStartsOnly = false;
-          auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift start ${formatMinHHMM(bestStartMin)} not in eligible list.`);
-        }
-      }
-
-      workingToday++;
-      const { aux, auditNotes } = scheduleAuxInsideShift(
-        bestStartMin,
-        bestEndMin,
-        a,
-        bestTpl,
-        cfg,
-        dayBaseSec
-      );
-      if (auditNotes.length > 0) auditErrors.push(...auditNotes);
-
-      // Build productive floor segments around aux blocks
-      const segs: AgentFloorSegment[] = [];
-      let curMin = bestStartMin;
-      let breakSec = 0;
-      let lunchSec = 0;
-      let meetingSec = 0;
-      let trainingSec = 0;
-
-      for (let i = 0; i < aux.length; i++) {
-        const b = aux[i];
-        if (b.startMin > curMin) {
-          segs.push({
-            agentIndex: a,
-            windowIndex: wi,
-            startSec: dayBaseSec + curMin * 60,
-            endSec: dayBaseSec + b.startMin * 60,
-            durationSec: (b.startMin - curMin) * 60,
-            ahtMultiplier: tier.ahtMultiplier,
-            acwSecPerCall: bestTpl.acwSecPerCall,
-          });
-        }
-        if (b.state === 'break') breakSec += b.durationSec;
-        else if (b.state === 'lunch') lunchSec += b.durationSec;
-        else if (b.state === 'meeting') meetingSec += b.durationSec;
-        else if (b.state === 'training') trainingSec += b.durationSec;
-
-        // Audit break overlap & peak protection
-        if (i > 0 && b.startMin < aux[i - 1].endMin - 1e-6) {
-          noOverlappingBreaks = false;
-          auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: overlapping break/lunch blocks.`);
-        }
-        if (
-          cfg.agentSim.breakRules.peakProtectionEnabled &&
-          peakEndMin > peakStartMin &&
-          (b.state === 'break' || b.state === 'lunch') &&
-          b.startMin < peakEndMin &&
-          b.endMin > peakStartMin
-        ) {
-          noBreaksInPeakProtection = false;
-          auditErrors.push(
-            `Agent ${a + 1} on ${w.displayDate}: ${b.state} (${formatMinHHMM(b.startMin)}-${formatMinHHMM(b.endMin)}) enters peak-protection window.`
-          );
-        }
-        if (b.startMin < w.openMin || b.endMin > w.closeMin) {
-          allInsideBusinessWindow = false;
-          auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: aux block outside business window.`);
-        }
-
-        curMin = Math.max(curMin, b.endMin);
-      }
-
-      if (curMin < bestEndMin) {
-        segs.push({
-          agentIndex: a,
-          windowIndex: wi,
-          startSec: dayBaseSec + curMin * 60,
-          endSec: dayBaseSec + bestEndMin * 60,
-          durationSec: (bestEndMin - curMin) * 60,
-          ahtMultiplier: tier.ahtMultiplier,
-          acwSecPerCall: bestTpl.acwSecPerCall,
+          return true;
         });
-      }
 
-      if (bestStartMin < w.openMin || bestEndMin > w.closeMin) {
-        allInsideBusinessWindow = false;
-        auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift exceeds business window.`);
-      }
-      const maxAllowedGrossHours = isAutoEligible
-        ? Math.max(D, autoTpl.lengthHours)
-        : Math.max(D, ...templates.map((t) => t.lengthHours));
-      if ((bestEndMin - bestStartMin) / 60 > maxAllowedGrossHours + 1e-6) {
-        noShiftBeyondCap = false;
-        auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift exceeds cap.`);
-      }
-
-      // Accumulate effective fractional floor coverage per slot
-      for (const seg of segs) {
-        floorSegments.push(seg);
-        for (let s = 0; s < w.slotCount; s++) {
-          const sStart = dayBaseSec + (w.openMin + s * slotMin) * 60;
-          const sEnd = sStart + slotSec;
-          const ov = Math.min(seg.endSec, sEnd) - Math.max(seg.startSec, sStart);
-          if (ov > 0) floorCov[s] += ov / slotSec;
-        }
-      }
-
-      const staffedFloorSec = segs.reduce((acc, x) => acc + x.durationSec, 0);
-      const breakAuxSec = breakSec + lunchSec + meetingSec + trainingSec;
-      const grossShiftSec = (bestEndMin - bestStartMin) * 60;
-
-      if (Math.abs(staffedFloorSec + breakAuxSec - grossShiftSec) > 1e-4) {
-        auditErrors.push(
-          `Agent ${a + 1} on ${w.displayDate}: segment + break duration mismatch (${staffedFloorSec + breakAuxSec} != ${grossShiftSec}).`
-        );
-      }
-
+    if (isOffDay || agentCands.length === 0) {
       assignments.push({
         agentIndex: a,
         agentLabel: `Agent ${a + 1}`,
@@ -1309,25 +1220,283 @@ export function buildAgentRoster(
         displayDate: w.displayDate,
         weekday: w.weekday,
         weekdayLabel: w.weekdayLabel,
-        isOffDay: false,
+        isOffDay: true,
         isWeekend,
-        templateName: pickedLabel,
-        shiftStartMin: bestStartMin,
-        shiftEndMin: bestEndMin,
-        startTimeStr: formatMinHHMM(bestStartMin),
-        endTimeStr: formatMinHHMM(bestEndMin),
-        grossShiftSec,
-        staffedFloorSec,
-        breakSec,
-        lunchSec,
-        meetingSec,
-        trainingSec,
-        breakAuxSec,
-        auxBlocks: aux,
-        floorSegments: segs,
+        templateName: isOffDay ? 'OFF DAY' : (winCandidates.length === 0 ? 'NO ELIGIBLE SHIFT' : 'REST / OVERNIGHT CARRYOVER'),
+        shiftStartMin: w.openMin,
+        shiftEndMin: w.openMin,
+        startTimeStr: 'OFF',
+        endTimeStr: 'OFF',
+        grossShiftSec: 0,
+        staffedFloorSec: 0,
+        breakSec: 0,
+        lunchSec: 0,
+        meetingSec: 0,
+        trainingSec: 0,
+        breakAuxSec: 0,
+        auxBlocks: [],
+        floorSegments: [],
+      });
+      return;
+    }
+
+    let pickedCand = agentCands[0];
+    let pickedFound = false;
+
+    if (floorX > 0) {
+      let minCov = Infinity;
+      let k0 = -1;
+      for (let s = 0; s < w.slotCount; s++) {
+        if (floorCov[s] < minCov - 1e-9) {
+          minCov = floorCov[s];
+          k0 = s;
+        }
+      }
+      if (minCov < floorX - 1e-6 && k0 >= 0) {
+        const k0StartMin = w.openMin + k0 * slotMin;
+        const k0EndMin = k0StartMin + slotMin;
+        const covering = agentCands.filter((c) => c.sMin < k0EndMin && c.eMin > k0StartMin);
+        if (covering.length > 0) {
+          let bestReach = -1;
+          let bestScore = -Infinity;
+          for (const c of covering) {
+            const reach = Math.min(w.closeMin, c.eMin);
+            const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
+            const sSlotEnd = Math.ceil((c.eMin - w.openMin) / slotMin);
+            let score = 0;
+            for (let s = sSlotStart; s < sSlotEnd; s++) {
+              const pos = resolveCovSlot(wi, s);
+              if (pos) score += demandErlangsByWindow[pos.wi][pos.slot] - floorCoverageByWindow[pos.wi][pos.slot];
+            }
+            if (reach > bestReach || (reach === bestReach && score > bestScore + 1e-12)) {
+              bestReach = reach;
+              bestScore = score;
+              pickedCand = c;
+              pickedFound = true;
+            }
+          }
+        } else {
+          let bestFloorGain = -Infinity;
+          let bestScore = -Infinity;
+          for (const c of agentCands) {
+            const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
+            const sSlotEnd = Math.ceil((c.eMin - w.openMin) / slotMin);
+            let gain = 0;
+            let score = 0;
+            for (let s = sSlotStart; s < sSlotEnd; s++) {
+              const pos = resolveCovSlot(wi, s);
+              if (pos) {
+                if (floorCoverageByWindow[pos.wi][pos.slot] < floorX) gain += floorX - floorCoverageByWindow[pos.wi][pos.slot];
+                score += demandErlangsByWindow[pos.wi][pos.slot] - floorCoverageByWindow[pos.wi][pos.slot];
+              }
+            }
+            if (gain > bestFloorGain + 1e-9 || (Math.abs(gain - bestFloorGain) <= 1e-9 && score > bestScore + 1e-12)) {
+              bestFloorGain = gain;
+              bestScore = score;
+              pickedCand = c;
+              pickedFound = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (!pickedFound) {
+      let bestScore = -Infinity;
+      for (const c of agentCands) {
+        const sSlotStart = Math.floor((c.sMin - w.openMin) / slotMin);
+        const sSlotEnd = Math.ceil((c.eMin - w.openMin) / slotMin);
+        let score = 0;
+        for (let s = sSlotStart; s < sSlotEnd; s++) {
+          const pos = resolveCovSlot(wi, s);
+          if (pos) score += demandErlangsByWindow[pos.wi][pos.slot] - floorCoverageByWindow[pos.wi][pos.slot];
+        }
+        if (score > bestScore + 1e-12) {
+          bestScore = score;
+          pickedCand = c;
+        }
+      }
+    }
+
+    const bestTpl = pickedCand.tpl;
+    const bestStartMin = pickedCand.sMin;
+    const bestEndMin = pickedCand.eMin;
+    const pickedLabel = pickedCand.label;
+
+    agentPrevEndGlobalMin[a] = (openDayNum - epochDayNum) * 1440 + bestEndMin;
+    {
+      let cur = bestStartMin;
+      while (cur < bestEndMin - 1e-6) {
+        const clockDay = openDayNum + Math.floor(cur / 1440);
+        const nextMidnight = (Math.floor(cur / 1440) + 1) * 1440;
+        const segEnd = Math.min(bestEndMin, nextMidnight);
+        agentClockDayMin[a].set(clockDay, (agentClockDayMin[a].get(clockDay) ?? 0) + (segEnd - cur));
+        cur = segEnd;
+      }
+    }
+
+    if (eligibleModSet) {
+      const modMin = ((bestStartMin % 1440) + 1440) % 1440;
+      if (!eligibleModSet.has(modMin)) {
+        eligibleStartsOnly = false;
+        auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift start ${formatMinHHMM(bestStartMin)} not in eligible list.`);
+      }
+    }
+
+    rosteredAgentsByWindow[wi]++;
+    const { aux, auditNotes } = scheduleAuxInsideShift(
+      bestStartMin,
+      bestEndMin,
+      a,
+      bestTpl,
+      cfg,
+      dayBaseSec
+    );
+    if (auditNotes.length > 0) auditErrors.push(...auditNotes);
+
+    const segs: AgentFloorSegment[] = [];
+    let curMin = bestStartMin;
+    let breakSec = 0;
+    let lunchSec = 0;
+    let meetingSec = 0;
+    let trainingSec = 0;
+
+    for (let i = 0; i < aux.length; i++) {
+      const b = aux[i];
+      if (b.startMin > curMin) {
+        segs.push({
+          agentIndex: a,
+          windowIndex: wi,
+          startSec: dayBaseSec + curMin * 60,
+          endSec: dayBaseSec + b.startMin * 60,
+          durationSec: (b.startMin - curMin) * 60,
+          ahtMultiplier: tier.ahtMultiplier,
+          acwSecPerCall: bestTpl.acwSecPerCall,
+        });
+      }
+      if (b.state === 'break') breakSec += b.durationSec;
+      else if (b.state === 'lunch') lunchSec += b.durationSec;
+      else if (b.state === 'meeting') meetingSec += b.durationSec;
+      else if (b.state === 'training') trainingSec += b.durationSec;
+
+      if (i > 0 && b.startMin < aux[i - 1].endMin - 1e-6) {
+        noOverlappingBreaks = false;
+        auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: overlapping break/lunch blocks.`);
+      }
+      if (
+        cfg.agentSim.breakRules.peakProtectionEnabled &&
+        peakEndMin > peakStartMin &&
+        (b.state === 'break' || b.state === 'lunch') &&
+        ((b.startMin < peakEndMin && b.endMin > peakStartMin) ||
+          (b.startMin < peakEndMin + 1440 && b.endMin > peakStartMin + 1440))
+      ) {
+        noBreaksInPeakProtection = false;
+        auditErrors.push(
+          `Agent ${a + 1} on ${w.displayDate}: ${b.state} (${formatMinHHMM(b.startMin)}-${formatMinHHMM(b.endMin)}) enters peak-protection window.`
+        );
+      }
+      if (b.startMin < w.openMin || b.endMin > spanCloseMin) {
+        allInsideBusinessWindow = false;
+        auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: aux block outside business window.`);
+      }
+
+      curMin = Math.max(curMin, b.endMin);
+    }
+
+    if (curMin < bestEndMin) {
+      segs.push({
+        agentIndex: a,
+        windowIndex: wi,
+        startSec: dayBaseSec + curMin * 60,
+        endSec: dayBaseSec + bestEndMin * 60,
+        durationSec: (bestEndMin - curMin) * 60,
+        ahtMultiplier: tier.ahtMultiplier,
+        acwSecPerCall: bestTpl.acwSecPerCall,
       });
     }
 
+    if (bestStartMin < w.openMin || bestEndMin > spanCloseMin) {
+      allInsideBusinessWindow = false;
+      auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift exceeds business window.`);
+    }
+    if ((bestEndMin - bestStartMin) / 60 > maxAllowedGrossHours + 1e-6) {
+      noShiftBeyondCap = false;
+      auditErrors.push(`Agent ${a + 1} on ${w.displayDate}: shift exceeds cap.`);
+    }
+
+    for (const seg of segs) {
+      floorSegments.push(seg);
+      for (let tWi = wi; tWi <= spanEndWi; tWi++) {
+        const tw = demand.windows[tWi];
+        const twBaseSec = winDayBaseSec[tWi];
+        const twCov = floorCoverageByWindow[tWi];
+        for (let s = 0; s < tw.slotCount; s++) {
+          const sStart = twBaseSec + (tw.openMin + s * slotMin) * 60;
+          const sEnd = sStart + slotSec;
+          const ov = Math.min(seg.endSec, sEnd) - Math.max(seg.startSec, sStart);
+          if (ov > 0) twCov[s] += ov / slotSec;
+        }
+      }
+    }
+
+    const staffedFloorSec = segs.reduce((acc, x) => acc + x.durationSec, 0);
+    const breakAuxSec = breakSec + lunchSec + meetingSec + trainingSec;
+    const grossShiftSec = (bestEndMin - bestStartMin) * 60;
+
+    if (Math.abs(staffedFloorSec + breakAuxSec - grossShiftSec) > 1e-4) {
+      auditErrors.push(
+        `Agent ${a + 1} on ${w.displayDate}: segment + break duration mismatch (${staffedFloorSec + breakAuxSec} != ${grossShiftSec}).`
+      );
+    }
+
+    assignments.push({
+      agentIndex: a,
+      agentLabel: `Agent ${a + 1}`,
+      tierLabel: tier.tierLabel,
+      ahtMultiplier: tier.ahtMultiplier,
+      windowIndex: wi,
+      dateStr: w.dateStr,
+      displayDate: w.displayDate,
+      weekday: w.weekday,
+      weekdayLabel: w.weekdayLabel,
+      isOffDay: false,
+      isWeekend,
+      templateName: pickedLabel,
+      shiftStartMin: bestStartMin,
+      shiftEndMin: bestEndMin,
+      startTimeStr: formatMinHHMM(bestStartMin),
+      endTimeStr: bestEndMin === 1440 && bestEndMin > bestStartMin ? '24:00' : formatMinHHMM(bestEndMin),
+      grossShiftSec,
+      staffedFloorSec,
+      breakSec,
+      lunchSec,
+      meetingSec,
+      trainingSec,
+      breakAuxSec,
+      auxBlocks: aux,
+      floorSegments: segs,
+    });
+  };
+
+  const hasAnyContSpan = contToNext.some((v) => v === 1);
+  if (hasAnyContSpan) {
+    for (let a = 0; a < agentCount; a++) {
+      for (let wi = 0; wi < W; wi++) {
+        assignAgentWindow(wi, a);
+      }
+    }
+    assignments.sort((x, y) => x.windowIndex - y.windowIndex || x.agentIndex - y.agentIndex);
+  } else {
+    for (let wi = 0; wi < W; wi++) {
+      for (let a = 0; a < agentCount; a++) {
+        assignAgentWindow(wi, a);
+      }
+    }
+  }
+
+  for (let wi = 0; wi < W; wi++) {
+    const w = demand.windows[wi];
+    const floorCov = floorCoverageByWindow[wi];
     for (let s = 0; s < w.slotCount; s++) {
       if (floorCov[s] < minFloorObserved) minFloorObserved = floorCov[s];
       if (floorX > 0 && floorCov[s] < floorX - 1e-6) {
@@ -1336,9 +1505,6 @@ export function buildAgentRoster(
         );
       }
     }
-
-    floorCoverageByWindow.push(floorCov);
-    rosteredAgentsByWindow.push(workingToday);
   }
 
   if (!isFinite(minFloorObserved)) minFloorObserved = 0;
@@ -1442,6 +1608,8 @@ function simulateAgentReplication(
   const slaDenomMode = cfg.sim.slaDenominator;
   const pickRule = cfg.sim.idleSeatPickRule;
 
+  const contToNext = computeContiguous247Flags(demand.windows);
+
   const winStartSec = new Float64Array(W);
   const winEndSec = new Float64Array(W);
   const winSlotOffset = new Int32Array(W);
@@ -1479,34 +1647,94 @@ function simulateAgentReplication(
   const slotAcwSec = new Float64Array(totalSlots);
   const slotAvailableSec = new Float64Array(totalSlots);
 
-  const addSegTime = (wi: number, aIdx: number, t1: number, t2: number, kind: 'H' | 'ACW' | 'V' | 'U') => {
+  const addSegTime = (blockWi: number, aIdx: number, t1: number, t2: number, kind: 'H' | 'ACW' | 'V' | 'U') => {
     if (t2 <= t1 + 1e-12) return;
     const dur = t2 - t1;
-    const idx = aIdx * W + wi;
+    const idx = aIdx * W + blockWi;
     if (kind === 'H') agentDayHandled[idx] += dur;
     else if (kind === 'ACW') agentDayAcw[idx] += dur;
     else if (kind === 'V') agentDayAvail[idx] += dur;
     else agentDayUnavail[idx] += dur;
 
-    const ws = winStartSec[wi];
-    const wSlotCount = demand.windows[wi].slotCount;
-    const off = winSlotOffset[wi];
-    let sIdx = Math.floor((t1 - ws) / slotSec);
-    if (sIdx < 0) sIdx = 0;
+    let wIdx = blockWi;
     let cur = t1;
-    while (cur < t2 - 1e-12 && sIdx < wSlotCount) {
-      const slotEnd = ws + (sIdx + 1) * slotSec;
-      const segEnd = t2 < slotEnd ? t2 : slotEnd;
-      const segDur = segEnd - cur;
-      if (segDur > 0) {
-        if (kind === 'H') slotHandledSec[off + sIdx] += segDur;
-        else if (kind === 'ACW') slotAcwSec[off + sIdx] += segDur;
-        else if (kind === 'V') slotAvailableSec[off + sIdx] += segDur;
+    while (cur < t2 - 1e-12 && wIdx < W) {
+      const ws = winStartSec[wIdx];
+      const we = winEndSec[wIdx];
+      if (cur >= we - 1e-12) {
+        wIdx++;
+        continue;
       }
-      cur = segEnd;
-      sIdx++;
+      const winEndT = t2 < we ? t2 : we;
+      const wSlotCount = demand.windows[wIdx].slotCount;
+      const off = winSlotOffset[wIdx];
+      let sIdx = Math.floor((cur - ws) / slotSec);
+      if (sIdx < 0) sIdx = 0;
+      let sCur = cur;
+      while (sCur < winEndT - 1e-12 && sIdx < wSlotCount) {
+        const slotEnd = ws + (sIdx + 1) * slotSec;
+        const segEnd = winEndT < slotEnd ? winEndT : slotEnd;
+        const segDur = segEnd - sCur;
+        if (segDur > 0) {
+          if (kind === 'H') slotHandledSec[off + sIdx] += segDur;
+          else if (kind === 'ACW') slotAcwSec[off + sIdx] += segDur;
+          else if (kind === 'V') slotAvailableSec[off + sIdx] += segDur;
+        }
+        sCur = segEnd;
+        sIdx++;
+      }
+      cur = winEndT;
+      wIdx++;
     }
   };
+
+  // Precompute continuous segment chains across contiguous 24/7 midnight boundaries
+  const S = roster.floorSegments.length;
+  const nextContSegIdx = new Int32Array(S).fill(-1);
+  const isContSeg = new Uint8Array(S);
+  const segChainEndSec = new Float64Array(S);
+  const segChainEndIsContMidnight = new Uint8Array(S);
+  const segPosInAgentIdx = new Int32Array(S);
+  const segsByAgent: number[][] = Array.from({ length: N }, () => []);
+  for (let si = 0; si < S; si++) {
+    segsByAgent[roster.floorSegments[si].agentIndex].push(si);
+  }
+  const isAtContMidnightEndSeg = (endSec: number, startWi: number): boolean => {
+    for (let wi = startWi; wi < W; wi++) {
+      if (contToNext[wi] === 1 && Math.abs(endSec - winEndSec[wi]) < 1e-6) return true;
+      if (winEndSec[wi] > endSec + 1e-6) break;
+    }
+    return false;
+  };
+  for (let a = 0; a < N; a++) {
+    const list = segsByAgent[a];
+    list.sort((i, j) => roster.floorSegments[i].startSec - roster.floorSegments[j].startSec);
+    for (let i = 0; i < list.length; i++) {
+      segPosInAgentIdx[list[i]] = i;
+    }
+    for (let i = 0; i < list.length - 1; i++) {
+      const si = list[i];
+      const siNext = list[i + 1];
+      const s0 = roster.floorSegments[si];
+      const s1 = roster.floorSegments[siNext];
+      if (Math.abs(s1.startSec - s0.endSec) < 1e-6 && isAtContMidnightEndSeg(s0.endSec, s0.windowIndex)) {
+        nextContSegIdx[si] = siNext;
+        isContSeg[siNext] = 1;
+      }
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      const si = list[i];
+      const nxt = nextContSegIdx[si];
+      if (nxt >= 0) {
+        segChainEndSec[si] = segChainEndSec[nxt];
+        segChainEndIsContMidnight[si] = segChainEndIsContMidnight[nxt];
+      } else {
+        const seg = roster.floorSegments[si];
+        segChainEndSec[si] = seg.endSec;
+        segChainEndIsContMidnight[si] = isAtContMidnightEndSeg(seg.endSec, seg.windowIndex) ? 1 : 0;
+      }
+    }
+  }
 
   // FIFO queue
   const qPrev = new Int32Array(numCalls).fill(-1);
@@ -1543,21 +1771,41 @@ function simulateAgentReplication(
   const agentBlockedSince = new Float64Array(N).fill(-1);
   const agentSegEnd = new Float64Array(N);
   const agentWinIdx = new Int32Array(N).fill(-1);
+  const agentSegIdx = new Int32Array(N).fill(-1);
+  const agentEndIsContMidnight = new Uint8Array(N);
   const agentAhtMult = new Float64Array(N).fill(1);
   const agentAcwSec = new Float64Array(N).fill(0);
 
-  const heap = new AgentEventHeap(numCalls + roster.floorSegments.length * 2 + W + 64);
-  for (let si = 0; si < roster.floorSegments.length; si++) {
+  const heap = new AgentEventHeap(numCalls + S * 2 + W + 64);
+  for (let si = 0; si < S; si++) {
     const seg = roster.floorSegments[si];
     heap.push(seg.startSec, EV_SHIFT_START, si);
-    heap.push(seg.endSec, EV_SHIFT_END, si);
+    if (nextContSegIdx[si] < 0) {
+      heap.push(seg.endSec, EV_SHIFT_END, si);
+    }
   }
   for (let wi = 0; wi < W; wi++) {
-    heap.push(winEndSec[wi], EV_WINDOW_CLOSE, wi);
+    if (!contToNext[wi]) {
+      heap.push(winEndSec[wi], EV_WINDOW_CLOSE, wi);
+    }
   }
   for (let c = 0; c < numCalls; c++) {
     heap.push(calls.arrival[c], EV_ARRIVAL, c);
   }
+
+  const creditChainInterval = (startSegIdx: number, aIdx: number, tStart: number, tEnd: number, kind: 'H' | 'ACW') => {
+    const segList = segsByAgent[aIdx];
+    const startPos = startSegIdx >= 0 ? segPosInAgentIdx[startSegIdx] : 0;
+    for (let p = startPos; p < segList.length; p++) {
+      const segObj = roster.floorSegments[segList[p]];
+      if (segObj.startSec >= tEnd - 1e-12) break;
+      const partStart = tStart > segObj.startSec ? tStart : segObj.startSec;
+      const partEnd = tEnd < segObj.endSec ? tEnd : segObj.endSec;
+      if (partEnd > partStart + 1e-12) {
+        addSegTime(segObj.windowIndex, aIdx, partStart, partEnd, kind);
+      }
+    }
+  };
 
   const dispatch = (now: number) => {
     while (qLen > 0) {
@@ -1572,7 +1820,7 @@ function simulateAgentReplication(
         if (!agentOnFloor[a] || agentBusy[a]) continue;
         const hEff = baseH * agentAhtMult[a];
         const acw = agentAcwSec[a];
-        if (now + hEff + acw <= agentSegEnd[a]) {
+        if (now + hEff + acw <= agentSegEnd[a] || agentEndIsContMidnight[a]) {
           if (pickRule === 'lowest_index') {
             if (bestA < 0) bestA = a;
           } else {
@@ -1602,7 +1850,7 @@ function simulateAgentReplication(
       agentBusy[bestA] = 1;
 
       const hEff = baseH * agentAhtMult[bestA];
-      addSegTime(wi, bestA, now, now + hEff, 'H');
+      creditChainInterval(agentSegIdx[bestA], bestA, now, now + hEff, 'H');
       agentDayCalls[bestA * W + wi] += 1;
 
       const wait = now - calls.arrival[c];
@@ -1622,34 +1870,65 @@ function simulateAgentReplication(
     if (ev.type === EV_SERVICE_END) {
       const a = ev.target;
       const acw = agentAcwSec[a];
-      if (acw > 0) {
+      if (acw > 0 && agentOnFloor[a]) {
         agentBusy[a] = 2; // post-call ACW state
-        addSegTime(agentWinIdx[a], a, now, now + acw, 'ACW');
+        creditChainInterval(agentSegIdx[a], a, now, now + acw, 'ACW');
         heap.push(now + acw, EV_ACW_END, a);
       } else {
         agentBusy[a] = 0;
-        agentIdleSince[a] = now;
-        agentBlockedSince[a] = -1;
+        if (agentOnFloor[a]) {
+          agentIdleSince[a] = now;
+          agentBlockedSince[a] = -1;
+        }
         dispatch(now);
       }
     } else if (ev.type === EV_ACW_END) {
       const a = ev.target;
       agentBusy[a] = 0;
-      agentIdleSince[a] = now;
-      agentBlockedSince[a] = -1;
+      if (agentOnFloor[a]) {
+        agentIdleSince[a] = now;
+        agentBlockedSince[a] = -1;
+      }
       dispatch(now);
     } else if (ev.type === EV_SHIFT_START) {
-      const seg = roster.floorSegments[ev.target];
+      const si = ev.target;
+      const seg = roster.floorSegments[si];
       const a = seg.agentIndex;
-      agentOnFloor[a] = 1;
-      agentBusy[a] = 0;
-      agentIdleSince[a] = now;
-      agentBlockedSince[a] = -1;
-      agentSegEnd[a] = seg.endSec;
-      agentWinIdx[a] = seg.windowIndex;
-      agentAhtMult[a] = seg.ahtMultiplier;
-      agentAcwSec[a] = seg.acwSecPerCall;
-      dispatch(now);
+      if (isContSeg[si]) {
+        const prevWi = agentWinIdx[a];
+        if (!agentBusy[a] && prevWi >= 0) {
+          const idleStart = agentIdleSince[a];
+          const blkStart = agentBlockedSince[a];
+          if (blkStart >= 0) {
+            addSegTime(prevWi, a, idleStart, blkStart, 'V');
+            addSegTime(prevWi, a, blkStart, now, 'U');
+          } else {
+            addSegTime(prevWi, a, idleStart, now, 'V');
+          }
+          agentIdleSince[a] = now;
+        }
+        agentBlockedSince[a] = -1;
+        agentSegIdx[a] = si;
+        agentWinIdx[a] = seg.windowIndex;
+        agentSegEnd[a] = segChainEndSec[si];
+        agentEndIsContMidnight[a] = segChainEndIsContMidnight[si];
+        agentAhtMult[a] = seg.ahtMultiplier;
+        agentAcwSec[a] = seg.acwSecPerCall;
+        dispatch(now);
+      } else {
+        agentOnFloor[a] = 1;
+        if (!agentBusy[a]) {
+          agentIdleSince[a] = now;
+        }
+        agentBlockedSince[a] = -1;
+        agentSegIdx[a] = si;
+        agentSegEnd[a] = segChainEndSec[si];
+        agentEndIsContMidnight[a] = segChainEndIsContMidnight[si];
+        agentWinIdx[a] = seg.windowIndex;
+        agentAhtMult[a] = seg.ahtMultiplier;
+        agentAcwSec[a] = seg.acwSecPerCall;
+        dispatch(now);
+      }
     } else if (ev.type === EV_ARRIVAL) {
       const c = ev.target;
       const gSlot = winSlotOffset[calls.windowIdx[c]] + calls.slotIdx[c];
@@ -1672,17 +1951,20 @@ function simulateAgentReplication(
       const seg = roster.floorSegments[ev.target];
       const a = seg.agentIndex;
       const wi = seg.windowIndex;
-      const idleStart = agentIdleSince[a];
-      const blkStart = agentBlockedSince[a];
-      if (blkStart >= 0) {
-        addSegTime(wi, a, idleStart, blkStart, 'V');
-        addSegTime(wi, a, blkStart, now, 'U');
-      } else {
-        addSegTime(wi, a, idleStart, now, 'V');
+      if (!agentBusy[a]) {
+        const idleStart = agentIdleSince[a];
+        const blkStart = agentBlockedSince[a];
+        if (blkStart >= 0) {
+          addSegTime(wi, a, idleStart, blkStart, 'V');
+          addSegTime(wi, a, blkStart, now, 'U');
+        } else {
+          addSegTime(wi, a, idleStart, now, 'V');
+        }
       }
       agentOnFloor[a] = 0;
-      agentBusy[a] = 0;
+      agentSegIdx[a] = -1;
       agentBlockedSince[a] = -1;
+      agentEndIsContMidnight[a] = 0;
     } else if (ev.type === EV_WINDOW_CLOSE) {
       const closeTime = winEndSec[ev.target];
       while (qHead >= 0) {
@@ -1935,7 +2217,7 @@ export function evaluateAgentScenario(
   const occupancyCapPassed = occCap === null || overall.occupancyPct.mean <= occCap;
   if (!occupancyCapPassed) passed = false;
 
-  const shrinkage = computeShrinkageSummary(cfg.agentSim.shrinkage);
+  const shrinkage = computeEffectiveShrinkageSummary(cfg);
   const slotSec = demand.slotSeconds;
 
   // Build per-agent-day summary
@@ -2047,16 +2329,55 @@ export function evaluateAgentScenario(
     }
   }
 
+  const maxRosteredPerDay =
+    roster.rosteredAgentsByWindow.length > 0
+      ? Math.max(...roster.rosteredAgentsByWindow)
+      : roster.agentCount;
+
   const requiredFloorSeats =
     options?.zeroBreakParityMode || options?.overrideCoverageByWindow
       ? roster.agentCount
       : Math.max(1, Math.ceil(avgPeakFloorSeats));
 
-  const requiredHeadcountExact =
+  const rosteredAgentsPerDay =
+    options?.zeroBreakParityMode || options?.overrideCoverageByWindow
+      ? requiredFloorSeats
+      : Math.max(requiredFloorSeats, maxRosteredPerDay);
+
+  const is247 = is247Demand(demand, cfg);
+  const daysOffPerAgent = Math.max(0, Math.min(5, Math.round(cfg.agentSim.weeklyPattern.daysOffPerAgent)));
+  const workDaysPerWeek = Math.max(1, 7 - daysOffPerAgent);
+  const daysOffFactor =
+    cfg.agentSim.shrinkageMode === 'flat_pct' && is247 && !options?.zeroBreakParityMode
+      ? 7 / workDaysPerWeek
+      : 1;
+
+  const hcBeforeShrinkage =
     cfg.agentSim.shrinkageMode === 'flat_pct'
-      ? computeRequiredHeadcountFlat(requiredFloorSeats, shrinkage.fraction)
-      : roster.agentCount;
+      ? rosteredAgentsPerDay * daysOffFactor
+      : Math.max(roster.agentCount, rosteredAgentsPerDay);
+
+  const requiredHeadcountExact = computeRequiredHeadcountFlat(hcBeforeShrinkage, shrinkage.fraction);
   const requiredHeadcountCeil = Math.ceil(requiredHeadcountExact);
+
+  const formulaText =
+    cfg.agentSim.shrinkageMode === 'flat_pct'
+      ? is247 && !options?.zeroBreakParityMode
+        ? `HC = ${rosteredAgentsPerDay} agents/day × 7 / (7 - ${daysOffPerAgent}) ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`
+        : `HC = ${rosteredAgentsPerDay} agents/day ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`
+      : `HC = ${Math.max(roster.agentCount, rosteredAgentsPerDay)} pooled agents (off-days simulated) ÷ (1 - ${(shrinkage.fraction).toFixed(4)}) = ${requiredHeadcountExact.toFixed(2)}`;
+
+  const headcountAssumptions: HeadcountAssumptions = {
+    is247,
+    shrinkageMode: cfg.agentSim.shrinkageMode,
+    requiredFloorSeats,
+    rosteredAgentsPerDay,
+    daysOffPerAgent,
+    daysOffFactor,
+    hcBeforeShrinkage,
+    nonSimulatedShrinkagePct: shrinkage.totalPct,
+    formulaText,
+  };
 
   // What-If Sensitivity Table
   const whatIfRows: WhatIfRow[] = [];
@@ -2088,7 +2409,8 @@ export function evaluateAgentScenario(
           volumeFactor: 1,
           ahtFactor: 1,
           shrinkagePct: shrinkage.totalPct,
-          requiredFloorSeats: seatsOrPoolSize,
+          requiredFloorSeats,
+          rosteredAgentsPerDay,
           requiredHeadcountExact,
           requiredHeadcountCeil,
           deltaHeadcount: 0,
@@ -2101,16 +2423,17 @@ export function evaluateAgentScenario(
         continue;
       }
 
-      if (sc.volF === 1 && sc.ahtF === 1 && cfg.agentSim.shrinkageMode === 'flat_pct') {
+      if (sc.volF === 1 && sc.ahtF === 1) {
         const newShrPct = Math.min(95, shrinkage.totalPct + sc.shrAdd);
-        const newHcExact = computeRequiredHeadcountFlat(seatsOrPoolSize, newShrPct / 100);
+        const newHcExact = computeRequiredHeadcountFlat(hcBeforeShrinkage, newShrPct / 100);
         const newHcCeil = Math.ceil(newHcExact);
         whatIfRows.push({
           scenario: sc.label,
           volumeFactor: 1,
           ahtFactor: 1,
           shrinkagePct: newShrPct,
-          requiredFloorSeats: seatsOrPoolSize,
+          requiredFloorSeats,
+          rosteredAgentsPerDay,
           requiredHeadcountExact: newHcExact,
           requiredHeadcountCeil: newHcCeil,
           deltaHeadcount: newHcCeil - requiredHeadcountCeil,
@@ -2163,22 +2486,16 @@ export function evaluateAgentScenario(
         break;
       }
 
-      const newShrPct = Math.min(95, shrinkage.totalPct + sc.shrAdd);
-      const hcExact =
-        cfg.agentSim.shrinkageMode === 'flat_pct'
-          ? computeRequiredHeadcountFlat(res.seatsOrPoolSize, newShrPct / 100)
-          : res.seatsOrPoolSize;
-      const hcCeil = Math.ceil(hcExact);
-
       whatIfRows.push({
         scenario: sc.label,
         volumeFactor: sc.volF,
         ahtFactor: sc.ahtF,
-        shrinkagePct: newShrPct,
-        requiredFloorSeats: res.seatsOrPoolSize,
-        requiredHeadcountExact: hcExact,
-        requiredHeadcountCeil: hcCeil,
-        deltaHeadcount: hcCeil - requiredHeadcountCeil,
+        shrinkagePct: res.shrinkage.totalPct,
+        requiredFloorSeats: res.requiredFloorSeats,
+        rosteredAgentsPerDay: res.rosteredAgentsPerDay,
+        requiredHeadcountExact: res.requiredHeadcountExact,
+        requiredHeadcountCeil: res.requiredHeadcountCeil,
+        deltaHeadcount: res.requiredHeadcountCeil - requiredHeadcountCeil,
         slaPct: res.overall.slaPct.mean,
         asaSec: res.overall.asaSec.mean,
         ansPct: res.overall.ansPct.mean,
@@ -2192,9 +2509,11 @@ export function evaluateAgentScenario(
   return {
     seatsOrPoolSize,
     requiredFloorSeats,
+    rosteredAgentsPerDay,
     requiredHeadcountExact,
     requiredHeadcountCeil,
     shrinkage,
+    headcountAssumptions,
     roster,
     passed,
     occupancyCapPassed,
@@ -2234,26 +2553,54 @@ export function checkAgentReachability(
       ? getEligibleStartModMinSet(cfg.agentSim.eligibleStartIntervals, slotMin)
       : null;
 
+  const contToNext = computeContiguous247Flags(demand.windows);
+  const reachableByWindow = demand.windows.map((w) => new Uint8Array(w.slotCount));
   let uncoveredSlots = 0;
   let uncoveredVolume = 0;
   let emptyWindows = 0;
 
-  for (const w of demand.windows) {
-    const reachable = new Uint8Array(w.slotCount);
+  for (let wi = 0; wi < demand.windows.length; wi++) {
+    const w = demand.windows[wi];
+    const canCrossNext = contToNext[wi] === 1;
+    let spanCloseMin = w.closeMin;
+    let spanEndWi = wi;
+    while (contToNext[spanEndWi]) {
+      spanEndWi++;
+      spanCloseMin += demand.windows[spanEndWi].slotCount * slotMin;
+    }
+
+    const markReachable = (sMin: number, eMin: number) => {
+      const sSlotStart = Math.max(0, Math.floor((sMin - w.openMin) / slotMin));
+      const sSlotEnd = Math.ceil((eMin - w.openMin) / slotMin);
+      for (let offSlot = sSlotStart; offSlot < sSlotEnd; offSlot++) {
+        let curWi = wi;
+        let rem = offSlot;
+        while (curWi <= spanEndWi) {
+          const sc = demand.windows[curWi].slotCount;
+          if (rem < sc) {
+            reachableByWindow[curWi][rem] = 1;
+            break;
+          }
+          rem -= sc;
+          curWi++;
+        }
+      }
+    };
+
     let candCount = 0;
     if (isAutoEligible && autoTpl) {
       const lenMin = Math.min(Math.round(autoTpl.lengthHours * 60), w.slotCount * slotMin);
       const stepSlots = Math.max(1, cfg.sim.shiftGranularitySlots);
-      const maxStartOffset = Math.max(0, w.closeMin - w.openMin - lenMin);
+      const maxStartOffset = canCrossNext
+        ? Math.max(0, w.closeMin - w.openMin - slotMin)
+        : Math.max(0, w.closeMin - w.openMin - lenMin);
       for (let offMin = 0; offMin <= maxStartOffset; offMin += stepSlots * slotMin) {
         const sMin = w.openMin + offMin;
         const eMin = sMin + lenMin;
-        if (eMin > w.closeMin) continue;
+        if (eMin > spanCloseMin) continue;
         if (eligibleModSet && !eligibleModSet.has(((sMin % 1440) + 1440) % 1440)) continue;
         candCount++;
-        const s0 = Math.max(0, Math.floor((sMin - w.openMin) / slotMin));
-        const s1 = Math.min(w.slotCount, Math.ceil((eMin - w.openMin) / slotMin));
-        for (let k = s0; k < s1; k++) reachable[k] = 1;
+        markReachable(sMin, eMin);
       }
     } else {
       for (const tpl of templates) {
@@ -2261,16 +2608,23 @@ export function checkAgentReachability(
         let sMin = parseTimeHHMM(tpl.startTime);
         if (w.closeMin > 1440 && sMin < w.openMin) sMin += 1440;
         if (sMin < w.openMin) sMin = w.openMin;
-        if (sMin + lenMin > w.closeMin) sMin = Math.max(w.openMin, w.closeMin - lenMin);
-        const eMin = Math.min(w.closeMin, sMin + lenMin);
+        if (!canCrossNext && sMin + lenMin > w.closeMin) {
+          sMin = Math.max(w.openMin, w.closeMin - lenMin);
+        } else if (sMin + lenMin > spanCloseMin) {
+          sMin = Math.max(w.openMin, spanCloseMin - lenMin);
+        }
+        const eMin = Math.min(spanCloseMin, sMin + lenMin);
         candCount++;
-        const s0 = Math.max(0, Math.floor((sMin - w.openMin) / slotMin));
-        const s1 = Math.min(w.slotCount, Math.ceil((eMin - w.openMin) / slotMin));
-        for (let k = s0; k < s1; k++) reachable[k] = 1;
+        markReachable(sMin, eMin);
       }
     }
 
     if (candCount === 0) emptyWindows++;
+  }
+
+  for (let wi = 0; wi < demand.windows.length; wi++) {
+    const w = demand.windows[wi];
+    const reachable = reachableByWindow[wi];
     for (let s = 0; s < w.slotCount; s++) {
       if (!reachable[s]) {
         uncoveredSlots++;
@@ -2450,7 +2804,7 @@ export function runAgentPoolSearch(
     else break;
   }
 
-  return evaluateAgentScenario(demand, best, cfg, {
+  const finalEval = evaluateAgentScenario(demand, best, cfg, {
     replications: cfg.agentSim.replications,
     uploadedRosteredHeadcount: options?.uploadedRosteredHeadcount,
     includeWhatIf: options?.includeWhatIf,
@@ -2458,6 +2812,30 @@ export function runAgentPoolSearch(
     onProgress: options?.onProgress,
     shouldCancel: options?.shouldCancel,
   });
+
+  if (cfg.agentSim.staffingInputType === 'auto_eligible' && options?.includeWhatIf && !finalEval.cancelled) {
+    const simpleCfg = cloneConfig(cfg);
+    simpleCfg.agentSim.applyEligibleStartsToSimpleMode = false;
+    simpleCfg.sim.rSearch = Math.min(8, cfg.sim.rSearch);
+    simpleCfg.sim.rFinal = Math.min(12, cfg.sim.rFinal);
+    const simpleRes = runMinimumSeatSearch(demand, simpleCfg, undefined, options?.shouldCancel);
+    if (simpleRes.acceptedSeats !== null) {
+      const simplePeak = simpleRes.finalCase
+        ? Math.max(0, ...simpleRes.finalCase.roster.coverageByWindow.flat())
+        : simpleRes.acceptedSeats;
+      finalEval.simpleModeComparison = {
+        simpleModeMinSeats: simpleRes.acceptedSeats,
+        simpleModePeakFloorSeats: simplePeak,
+        agentRosteredPerDay: finalEval.rosteredAgentsPerDay,
+        agentPeakFloorSeats: finalEval.requiredFloorSeats,
+        deltaDailyShifts: finalEval.rosteredAgentsPerDay - simpleRes.acceptedSeats,
+        deltaFloorSeats: finalEval.requiredFloorSeats - simpleRes.acceptedSeats,
+        eligibleStartsCount: cfg.agentSim.eligibleStartsEnabled ? cfg.agentSim.eligibleStartIntervals.length : null,
+      };
+    }
+  }
+
+  return finalEval;
 }
 
 export const AGENT_STATE_LIST: AgentState[] = [

@@ -15,6 +15,9 @@ A 100% client-side, zero-runtime-dependency discrete-event contact center queue 
   - Exact per-seat-day conservation holds across every replication:
     $$H + V + U = S$$
     where **Occupancy** $= \frac{H}{H + V}$ and **Utilization** $= \frac{H + V}{S} = 1 - \frac{U}{S}$.
+- **Single Answer Threshold & Optional Report-Only ASA**:
+  - One **Answer threshold $T$ (s)** (`targets.sla.thresholdSec`) drives Service Level ($\text{SL}\%$) everywhere: Main Overall target, Daily Floor, Interval Floor, Agent & Shift Sim, and What-If scenarios.
+  - **ASA** is an optional report-only KPI by default (`targets.asa.enabled = false`). When enabled, its single Max ASA limit $Y$ (s) is shared by Overall, Daily Floor, and Interval Floor checks.
 - **Erlang C / A & Student-t Confidence Intervals**:
   - Traffic intensity: $A = \frac{\text{CallsPerSlot} \cdot \text{AHT}}{\text{SlotSec}}$
   - Delay probability: $P_w = C(n, A)$ via numerically stable Erlang-B recursion
@@ -27,9 +30,9 @@ A 100% client-side, zero-runtime-dependency discrete-event contact center queue 
   - Agent states tracked: `available`, `on_call`, `acw`, `break`, `lunch`, `meeting`, `training`, `offline`.
   - Exact extended time conservation per agent-day:
     $$H + \text{ACW} + V + U = S_{\text{floor}}, \qquad S_{\text{floor}} + B_{\text{break+lunch+meeting+training}} = S_{\text{gross}}$$
-  - Shrinkage converts floor seats into required headcount via:
-    $$\text{Headcount} = \frac{\text{FloorSeats}}{1 - \text{Shrinkage}}$$
-    (or directly via simulated Mon–Sun off-days and aux blocks), plus gap vs. uploaded rostered headcount and What-If sensitivity (+10% volume, +5% AHT, +3 pt shrinkage, Combined).
+  - Shrinkage converts daily rostered floor staffing (`max(requiredFloorSeats, rosteredAgentsPerDay)`) into required headcount via:
+    $$\text{Headcount} = \frac{\text{AgentsPerDay} \times \text{DaysOffFactor}_{24/7}}{1 - \text{NonSimulatedShrinkage}}$$
+    where for 24/7 operations $\text{DaysOffFactor}_{24/7} = \frac{7}{7 - \text{DaysOffPerAgent}}$ and breaks, lunch, and scheduled aux are simulated directly (only Leave, Sick, Training, Coaching, Attrition enter flat shrinkage), plus gap vs. uploaded rostered headcount, Simple-mode minimum comparison, and What-If sensitivity (+10% volume, +5% AHT, +3 pt shrinkage, Combined).
 
 ## Running Locally
 
@@ -37,7 +40,7 @@ A 100% client-side, zero-runtime-dependency discrete-event contact center queue 
 # Install dependencies (clean peer resolution)
 npm install
 
-# Run all 27 self-tests and UAT trust benchmark gates (G1-G8)
+# Run all self-tests and UAT trust benchmark gates (G1-G8)
 npm test
 
 # Rebuild inline worker bundle and start Vite dev server on port 3000

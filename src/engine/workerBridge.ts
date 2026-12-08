@@ -5,6 +5,7 @@ import { AppConfig } from './config';
 import { ProcessedDemand } from './csvCalendar';
 import { computeMinFloorSeatsLowerBound } from './roster';
 import {
+  buildInfeasibleDiagnostic,
   CaseEvaluation,
   evaluateSeatCount,
   runStationaryValidation,
@@ -198,24 +199,36 @@ async function runChunkedMainThreadSearch(
     }
 
     let passingP: number | null = resN0.passed ? n0 : null;
+    let lastTestedEval: CaseEvaluation = resN0;
     if (passingP === null) {
       let cur = n0 + cfg.sim.ascentFirstOffset;
+      if (cur > cfg.seats.maxSeatsCap && n0 < cfg.seats.maxSeatsCap) {
+        cur = cfg.seats.maxSeatsCap;
+      }
       while (cur <= cfg.seats.maxSeatsCap) {
         if (isCancelled()) {
           onDone({ status: 'CANCELLED', message: 'Cancelled by user.', n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log });
           return;
         }
         const r = await evalStep(cur, 'ascend', cfg.sim.rSearch, searchSeed);
+        lastTestedEval = r;
         if (r.passed) {
           passingP = cur;
           break;
         }
-        cur += cfg.sim.ascentIncrement;
+        const nextCur = cur + cfg.sim.ascentIncrement;
+        if (nextCur > cfg.seats.maxSeatsCap && cur < cfg.seats.maxSeatsCap) {
+          cur = cfg.seats.maxSeatsCap;
+        } else {
+          cur = nextCur;
+        }
       }
     }
 
     if (passingP === null) {
-      onDone({ status: 'INFEASIBLE', message: `Infeasible within max seats cap (${cfg.seats.maxSeatsCap}).`, n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log });
+      const diag = buildInfeasibleDiagnostic(lastTestedEval, cfg);
+      log.push(diag.message);
+      onDone({ status: 'INFEASIBLE', message: diag.message, n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log, infeasibleWorstSlots: diag.worstSlots });
       return;
     }
 
@@ -244,11 +257,14 @@ async function runChunkedMainThreadSearch(
         finalCase = fin;
         break;
       }
+      lastTestedEval = fin;
       bestN++;
     }
 
     if (!finalCase) {
-      onDone({ status: 'INFEASIBLE', message: `Infeasible within max seats cap (${cfg.seats.maxSeatsCap}).`, n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log });
+      const diag = buildInfeasibleDiagnostic(lastTestedEval, cfg);
+      log.push(diag.message);
+      onDone({ status: 'INFEASIBLE', message: diag.message, n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log, infeasibleWorstSlots: diag.worstSlots });
       return;
     }
 

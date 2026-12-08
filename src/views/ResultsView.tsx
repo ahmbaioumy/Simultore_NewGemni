@@ -169,11 +169,18 @@ export const ResultsView: React.FC<{
         <div className="rounded-lg border border-neutral-200 bg-white p-3.5">
           <div className="flex items-center justify-between">
             <span className="text-[11px] text-neutral-500">ASA (s)</span>
-            <StatusChip pass={!cfg.targets.asa.enabled || ov.asaSec.mean <= cfg.targets.asa.maxSec} />
+            {cfg.targets.asa.enabled ? (
+              <StatusChip pass={ov.asaSec.mean <= cfg.targets.asa.maxSec} />
+            ) : (
+              <span className="rounded bg-neutral-200 px-2 py-0.5 text-[10px] font-bold tracking-wide text-neutral-700">
+                REPORT ONLY
+              </span>
+            )}
           </div>
           <div className="mt-0.5 font-mono-num text-xl font-bold text-neutral-900">{ov.asaSec.mean.toFixed(2)} s</div>
           <div className="mt-1 font-mono-num text-[10px] text-neutral-500">
-            CI [{ov.asaSec.ciLow.toFixed(2)}, {ov.asaSec.ciHigh.toFixed(2)}] · Max {cfg.targets.asa.maxSec}s
+            CI [{ov.asaSec.ciLow.toFixed(2)}, {ov.asaSec.ciHigh.toFixed(2)}] ·{' '}
+            {cfg.targets.asa.enabled ? `Max ${cfg.targets.asa.maxSec}s` : 'Report-only (OFF)'}
           </div>
         </div>
         <div className="rounded-lg border border-neutral-200 bg-white p-3.5">
@@ -544,9 +551,9 @@ export const ResultsView: React.FC<{
       {
         level: 'Overall',
         kpi: 'ASA (s)',
-        target: cfg.targets.asa.enabled ? `<= ${cfg.targets.asa.maxSec}s` : 'Disabled',
+        target: cfg.targets.asa.enabled ? `<= ${cfg.targets.asa.maxSec}s` : 'Report-only (OFF)',
         stat: ov.asaSec,
-        status: !cfg.targets.asa.enabled ? 'OFF' : ov.asaSec.mean <= cfg.targets.asa.maxSec ? 'PASS' : 'FAIL',
+        status: !cfg.targets.asa.enabled ? 'REPORT' : ov.asaSec.mean <= cfg.targets.asa.maxSec ? 'PASS' : 'FAIL',
       },
       { level: 'Overall', kpi: 'Avg Wait All Offered (s)', target: '—', stat: ov.avgWaitAllSec, status: 'INFO' },
       { level: 'Overall', kpi: 'Avg Abandon Wait (s)', target: '—', stat: ov.avgAbandonWaitSec, status: 'INFO' },
@@ -587,15 +594,21 @@ export const ResultsView: React.FC<{
     const dayBlocks = fc!.roster.blocks.filter((b) => b.dateStr === dateIso);
     const w = demand!.windows.find((win) => win.dateStr === dateIso);
     if (!w) return [];
+    const dayBaseSec =
+      (Math.floor(Date.parse(w.dateStr + 'T00:00:00Z') / 86400000) - fc!.roster.epochDayNum) * 86400;
+    const slotSec = demand!.slotSeconds;
     const slotLabels = dayIntervals.map((i) => i.intervalLabel);
     return Array.from({ length: fc!.seats }, (_, sIdx) => {
       const blk = dayBlocks.find((b) => b.seatIndex === sIdx);
+      const seatBlocks = fc!.roster.blocks.filter((b) => b.seatIndex === sIdx);
       const row: Record<string, any> = {
         seat: `Seat ${sIdx + 1}`,
-        shift: blk ? `${blk.startTimeStr}–${blk.endTimeStr}` : 'OFF',
+        shift: blk ? `${blk.startTimeStr}–${blk.endTimeStr}` : 'Spans/OFF',
       };
       slotLabels.forEach((lbl, slotIdx) => {
-        const on = blk && slotIdx >= blk.startSlot && slotIdx < blk.startSlot + blk.lengthSlots ? 1 : 0;
+        const sStart = dayBaseSec + (w.openMin + slotIdx * cfg.slotMinutes) * 60;
+        const sEnd = sStart + slotSec;
+        const on = seatBlocks.some((b) => b.startSec < sEnd - 1e-6 && b.endSec > sStart + 1e-6) ? 1 : 0;
         row[lbl] = on;
       });
       return row;
@@ -783,13 +796,14 @@ export const ResultsView: React.FC<{
               { key: 'offered', label: 'Offered', type: 'number', exportValue: (r) => r.offered.mean, render: (r) => r.offered.mean.toFixed(1) },
               { key: 'answered', label: 'Answered', type: 'number', exportValue: (r) => r.answered.mean, render: (r) => r.answered.mean.toFixed(1) },
               { key: 'abandoned', label: 'Aband', type: 'number', exportValue: (r) => r.abandoned.mean, render: (r) => r.abandoned.mean.toFixed(1) },
-              { key: 'sla', label: 'SLA %', type: 'percent', exportValue: (r) => r.slaPct.mean, render: (r) => `${r.slaPct.mean.toFixed(2)}%` },
-              { key: 'asa', label: 'ASA (s)', type: 'number', exportValue: (r) => r.asaSec.mean, render: (r) => r.asaSec.mean.toFixed(2) },
-              { key: 'ans', label: 'Ans %', type: 'percent', exportValue: (r) => r.ansPct.mean, render: (r) => `${r.ansPct.mean.toFixed(2)}%` },
+              { key: 'sla', label: 'Pooled SLA %', type: 'percent', exportValue: (r) => r.pooledSlaPct, render: (r) => `${r.pooledSlaPct.toFixed(2)}%` },
+              { key: 'asa', label: 'Pooled ASA (s)', type: 'number', exportValue: (r) => r.pooledAsaSec, render: (r) => r.pooledAsaSec.toFixed(2) },
+              { key: 'ans', label: 'Pooled Ans %', type: 'percent', exportValue: (r) => r.pooledAnsPct, render: (r) => `${r.pooledAnsPct.toFixed(2)}%` },
               { key: 'occ', label: 'Occ %', type: 'percent', exportValue: (r) => r.occupancyPct.mean, render: (r) => `${r.occupancyPct.mean.toFixed(2)}%` },
               { key: 'util', label: 'Util %', type: 'percent', exportValue: (r) => r.utilizationPct.mean, render: (r) => `${r.utilizationPct.mean.toFixed(2)}%` },
               { key: 'avgQueue', label: 'Avg Q', type: 'number', exportValue: (r) => r.avgQueue.mean, render: (r) => r.avgQueue.mean.toFixed(2) },
               { key: 'maxQueue', label: 'Max Q', type: 'number', exportValue: (r) => r.maxQueue.mean, render: (r) => r.maxQueue.mean.toFixed(1) },
+              { key: 'floor', label: 'Floor', type: 'string', exportValue: (r) => (r.qualifiesForFloor ? (r.passesIntervalFloor ? 'PASS' : 'FAIL') : 'N/Q'), render: (r) => (r.qualifiesForFloor ? (r.passesIntervalFloor ? 'PASS' : 'FAIL') : '—') },
             ]}
             rows={fc.byInterval}
             pageSize={cfg.sim.tablePageSize}

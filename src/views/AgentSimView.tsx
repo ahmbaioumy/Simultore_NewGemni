@@ -10,7 +10,7 @@ import {
   AgentSimEvaluation,
   ParsedStaffingCurve,
   WhatIfRow,
-  computeShrinkageSummary,
+  computeEffectiveShrinkageSummary,
   generateEligibleIntervalsCsv,
   generateSampleStaffingCsv,
   parseEligibleIntervalsCsv,
@@ -60,7 +60,7 @@ export const AgentSimView: React.FC<{
   const eligibleFileRef = React.useRef<HTMLInputElement>(null);
 
   const ac = cfg.agentSim;
-  const shrSummary = computeShrinkageSummary(ac.shrinkage);
+  const shrSummary = computeEffectiveShrinkageSummary(cfg);
 
   const patchAgentSim = (patch: Partial<AppConfig['agentSim']>) =>
     onUpdateConfig({ ...cfg, agentSim: { ...ac, ...patch } });
@@ -221,6 +221,7 @@ export const AgentSimView: React.FC<{
   const whatIfCols: TableColumnDef<WhatIfRow>[] = [
     { key: 'scenario', label: 'Scenario', type: 'string' },
     { key: 'requiredFloorSeats', label: 'Floor Seats', type: 'number' },
+    { key: 'rosteredAgentsPerDay', label: 'Agents / Day', type: 'number' },
     { key: 'shrinkagePct', label: 'Shrinkage %', type: 'percent', render: (r) => `${r.shrinkagePct.toFixed(1)}%` },
     { key: 'requiredHeadcountExact', label: 'Req HC (Exact)', type: 'number', render: (r) => r.requiredHeadcountExact.toFixed(2) },
     { key: 'requiredHeadcountCeil', label: 'Req HC (Ceil)', type: 'number' },
@@ -512,6 +513,18 @@ export const AgentSimView: React.FC<{
               type="button"
               onClick={() =>
                 patchAgentSim({
+                  eligibleStartIntervals: ['00:00', '02:00', '04:00', '06:00', '08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00', '22:00'],
+                  eligibleStartsEnabled: true,
+                })
+              }
+              className="rounded border border-neutral-300 bg-white px-2.5 py-1 text-[11px] font-medium hover:bg-neutral-50"
+            >
+              Every 2h (Default)
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                patchAgentSim({
                   eligibleStartIntervals: ['00:00', '06:00', '08:00', '09:00', '10:00', '12:00', '15:00'],
                   eligibleStartsEnabled: true,
                 })
@@ -662,13 +675,12 @@ export const AgentSimView: React.FC<{
             </span>
           </div>
 
-          <div className="grid grid-cols-3 gap-3 sm:grid-cols-6">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-5">
             {[
               ['annualLeavePct', 'Leave %'],
               ['sickPct', 'Sick %'],
               ['trainingPct', 'Train %'],
               ['coachingPct', 'Coach %'],
-              ['meetingsPct', 'Meet %'],
               ['attritionPct', 'Attrit %'],
             ].map(([k, lbl]) => (
               <div key={k}>
@@ -680,13 +692,16 @@ export const AgentSimView: React.FC<{
                   step="0.5"
                   value={(ac.shrinkage as any)[k]}
                   onChange={(e) =>
-                    patchAgentSim({ shrinkage: { ...ac.shrinkage, [k]: Math.max(0, Number(e.target.value)) } })
+                    patchAgentSim({ shrinkage: { ...ac.shrinkage, [k]: Math.max(0, Number(e.target.value)), meetingsPct: 0 } })
                   }
                   className={inputCls}
                 />
               </div>
             ))}
           </div>
+          <p className="text-[11px] text-neutral-500">
+            Breaks, lunch &amp; scheduled aux are directly simulated inside shifts — flat shrinkage % includes only non-simulated components (Leave, Sick, Training, Coaching, Attrition).
+          </p>
 
           <div className="grid grid-cols-2 gap-4 border-t border-neutral-100 pt-3">
             <div>
@@ -696,8 +711,8 @@ export const AgentSimView: React.FC<{
                 onChange={(e) => patchAgentSim({ shrinkageMode: e.target.value as any })}
                 className={inputCls}
               >
-                <option value="flat_pct">Flat %: HC = Seats / (1 - shrinkage)</option>
-                <option value="real_offdays">Simulate Real Off-Days (Mon–Sun Pool)</option>
+                <option value="flat_pct">Flat %: HC = Agents/Day × Days-Off (24/7) / (1 - shrinkage)</option>
+                <option value="real_offdays">Simulate Real Off-Days (Mon–Sun Pool + Flat % Shrinkage)</option>
               </select>
             </div>
             <div>
@@ -1125,7 +1140,9 @@ export const AgentSimView: React.FC<{
               <div className="mt-1 font-mono-num text-2xl font-bold text-[var(--sq-red)]">
                 {result.requiredFloorSeats}
               </div>
-              <div className="text-[10px] text-neutral-400">Agent pool: {result.seatsOrPoolSize}</div>
+              <div className="text-[10px] text-neutral-500">
+                Rostered/day: {result.rosteredAgentsPerDay} · Pool: {result.seatsOrPoolSize}
+              </div>
             </div>
             <div className="rounded-xl border border-neutral-200 bg-white p-4">
               <div className="text-[11px] text-neutral-500">Required Headcount</div>
@@ -1137,7 +1154,7 @@ export const AgentSimView: React.FC<{
               </div>
             </div>
             <div className="rounded-xl border border-neutral-200 bg-white p-4">
-              <div className="text-[11px] text-neutral-500">SLA %</div>
+              <div className="text-[11px] text-neutral-500">SLA % (T={cfg.targets.sla.thresholdSec}s)</div>
               <div className="mt-1 font-mono-num text-2xl font-bold text-neutral-900">
                 {result.overall.slaPct.mean.toFixed(2)}%
               </div>
@@ -1146,7 +1163,9 @@ export const AgentSimView: React.FC<{
               </div>
             </div>
             <div className="rounded-xl border border-neutral-200 bg-white p-4">
-              <div className="text-[11px] text-neutral-500">ASA / Answer %</div>
+              <div className="text-[11px] text-neutral-500">
+                ASA {!cfg.targets.asa.enabled ? '(report-only)' : `(<= ${cfg.targets.asa.maxSec}s)`} / Ans%
+              </div>
               <div className="mt-1 font-mono-num text-2xl font-bold text-neutral-900">
                 {result.overall.asaSec.mean.toFixed(2)}s
               </div>
@@ -1173,6 +1192,57 @@ export const AgentSimView: React.FC<{
               </div>
             </div>
           </div>
+
+          {result.simpleModeComparison && (
+            <div className="rounded-xl border border-neutral-200 bg-white px-5 py-3 text-xs text-neutral-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <span className="font-semibold text-neutral-900">Shift-Start &amp; Break Cost vs Simple-Mode Minimum:</span>{' '}
+                Auto-Eligible needs{' '}
+                <strong className="font-mono-num">{result.simpleModeComparison.agentRosteredPerDay}</strong> daily rostered shift-seats
+                {' '}(peak concurrent floor: <strong className="font-mono-num">{result.simpleModeComparison.agentPeakFloorSeats}</strong>)
+                {' '}vs Simple-mode unrestricted minimum of{' '}
+                <strong className="font-mono-num">{result.simpleModeComparison.simpleModeMinSeats}</strong> seats
+                {' '}(<span className={result.simpleModeComparison.deltaDailyShifts > 0 ? 'font-bold text-[var(--sq-red)]' : 'font-semibold'}>
+                  {result.simpleModeComparison.deltaDailyShifts >= 0 ? '+' : ''}
+                  {result.simpleModeComparison.deltaDailyShifts} daily shifts
+                </span>
+                ; peak floor delta{' '}
+                <span className="font-mono-num">
+                  {result.simpleModeComparison.deltaFloorSeats >= 0 ? '+' : ''}
+                  {result.simpleModeComparison.deltaFloorSeats}
+                </span>
+                {result.simpleModeComparison.eligibleStartsCount !== null
+                  ? `, ${result.simpleModeComparison.eligibleStartsCount} eligible start slots`
+                  : ', unrestricted starts'}
+                ).
+              </div>
+            </div>
+          )}
+
+          {result.headcountAssumptions && (
+            <div className="rounded-xl border border-neutral-200 bg-neutral-50 px-5 py-4 space-y-2 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-neutral-900">Headcount &amp; Shrinkage Assumptions</span>
+                <span className="rounded border border-neutral-300 bg-white px-2 py-0.5 font-mono text-[10px] font-semibold text-neutral-700">
+                  {result.headcountAssumptions.is247 ? '24/7 Continuous (Days-Off Cover Active)' : 'Scheduled Window (Non-24/7)'}
+                </span>
+              </div>
+              <div className="font-mono text-[11px] text-neutral-900 bg-white border border-neutral-200 rounded px-3 py-2">
+                {result.headcountAssumptions.formulaText} → Ceil: <strong>{result.requiredHeadcountCeil}</strong>
+              </div>
+              <div className="flex flex-wrap gap-x-6 gap-y-1 text-[11px] text-neutral-600">
+                <span>
+                  Agents/day basis: <strong>max(Floor {result.headcountAssumptions.requiredFloorSeats}, Rostered/day {result.rosteredAgentsPerDay}) = {result.headcountAssumptions.rosteredAgentsPerDay}</strong>
+                </span>
+                <span>
+                  Days-off cover: <strong>{result.headcountAssumptions.is247 && result.headcountAssumptions.shrinkageMode === 'flat_pct' ? `7 / (7 - ${result.headcountAssumptions.daysOffPerAgent}) = ×${result.headcountAssumptions.daysOffFactor.toFixed(2)}` : 'Simulated / 1.00×'}</strong>
+                </span>
+                <span>
+                  Non-simulated flat shrinkage: <strong>{result.headcountAssumptions.nonSimulatedShrinkagePct.toFixed(1)}%</strong> (Leave {result.shrinkage.breakdown.annualLeavePct}% + Sick {result.shrinkage.breakdown.sickPct}% + Training {result.shrinkage.breakdown.trainingPct}% + Coaching {result.shrinkage.breakdown.coachingPct}% + Attrition {result.shrinkage.breakdown.attritionPct}% — breaks, lunch &amp; scheduled aux simulated in DES)
+                </span>
+              </div>
+            </div>
+          )}
 
           {/* Audit & Uploaded Gap Banner */}
           <div className="rounded-xl border border-neutral-200 bg-white p-5 space-y-3">

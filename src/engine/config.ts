@@ -278,15 +278,11 @@ export interface AppConfig {
     dailyFloor: {
       enabled: boolean;
       slaPct: number;
-      slaThresholdSec: number;
-      asaMaxSec: number;
       ansMinPct: number;
     };
     intervalFloor: {
       enabled: boolean;
       slaPct: number;
-      slaThresholdSec: number;
-      asaMaxSec: number;
       ansMinPct: number;
       minVolumeToQualify: number;
       minPassSharePct: number;
@@ -407,20 +403,18 @@ export const DEFAULT_CONFIG: AppConfig = {
   },
   targets: {
     sla: { enabled: true, pct: 80, thresholdSec: 20 },
-    asa: { enabled: true, maxSec: 15, includeAbandonedWaits: false },
+    asa: { enabled: false, maxSec: 15, includeAbandonedWaits: false },
     ans: { enabled: true, minPct: 90 },
     patience: { mode: 'exponential', meanOrCutoffSec: 120 },
   },
   levels: {
-    dailyFloor: { enabled: false, slaPct: 75, slaThresholdSec: 20, asaMaxSec: 20, ansMinPct: 85 },
+    dailyFloor: { enabled: false, slaPct: 75, ansMinPct: 85 },
     intervalFloor: {
       enabled: false,
       slaPct: 70,
-      slaThresholdSec: 20,
-      asaMaxSec: 25,
       ansMinPct: 80,
-      minVolumeToQualify: 1,
-      minPassSharePct: 100,
+      minVolumeToQualify: 5,
+      minPassSharePct: 95,
     },
   },
   randomness: {
@@ -543,7 +537,7 @@ export const DEFAULT_CONFIG: AppConfig = {
         slaEnabled: true,
         slaPct: 80,
         slaThresholdSec: 20,
-        asaEnabled: true,
+        asaEnabled: false,
         asaMaxSec: 15,
         ansEnabled: true,
         ansMinPct: 90,
@@ -576,7 +570,7 @@ export const DEFAULT_CONFIG: AppConfig = {
         slaEnabled: true,
         slaPct: 80,
         slaThresholdSec: 20,
-        asaEnabled: true,
+        asaEnabled: false,
         asaMaxSec: 15,
         ansEnabled: false,
         ansMinPct: 90,
@@ -750,7 +744,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       sickPct: 3,
       trainingPct: 2,
       coachingPct: 2,
-      meetingsPct: 1,
+      meetingsPct: 0,
       attritionPct: 1,
     },
     weeklyPattern: {
@@ -817,7 +811,7 @@ export const DEFAULT_CONFIG: AppConfig = {
       auxType: 'meeting',
     },
     eligibleStartsEnabled: false,
-    eligibleStartIntervals: ['00:00', '06:00', '08:00', '09:00', '10:00', '12:00', '15:00'],
+    eligibleStartIntervals: ['00:00', '02:00', '04:00', '06:00', '08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00', '22:00'],
     applyEligibleStartsToSimpleMode: false,
     breakRules: {
       peakProtectionEnabled: true,
@@ -884,5 +878,15 @@ export function mergeConfig(partial: Partial<AppConfig>): AppConfig {
     }
     return out;
   };
-  return deepMerge(base, partial);
+  const merged = deepMerge(base, partial) as AppConfig;
+  // Strip deprecated per-floor ASA/SLA-threshold overrides if present in saved state
+  if (merged.levels?.dailyFloor) {
+    delete (merged.levels.dailyFloor as any).slaThresholdSec;
+    delete (merged.levels.dailyFloor as any).asaMaxSec;
+  }
+  if (merged.levels?.intervalFloor) {
+    delete (merged.levels.intervalFloor as any).slaThresholdSec;
+    delete (merged.levels.intervalFloor as any).asaMaxSec;
+  }
+  return merged;
 }

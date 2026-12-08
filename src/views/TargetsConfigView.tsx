@@ -63,7 +63,7 @@ export const TargetsConfigView: React.FC<{
                 />
               </div>
               <div>
-                <span className="block text-[11px] text-neutral-500">Threshold T (s)</span>
+                <span className="block text-[11px] text-neutral-500">Answer threshold T (s)</span>
                 <input
                   type="number"
                   step="1"
@@ -73,6 +73,9 @@ export const TargetsConfigView: React.FC<{
                 />
               </div>
             </div>
+            <p className="text-[10px] text-neutral-500">
+              Single T drives SL% everywhere: Main, Daily/Interval Floors, Agent Sim &amp; What-If.
+            </p>
           </div>
 
           {/* ASA */}
@@ -84,16 +87,17 @@ export const TargetsConfigView: React.FC<{
                 onChange={(e) => patchTargets({ asa: { ...cfg.targets.asa, enabled: e.target.checked } })}
                 className="accent-[var(--sq-red)]"
               />
-              ASA Target (&lt;= Y sec)
+              ASA Limit (optional; report-only when OFF)
             </label>
             <div>
               <span className="block text-[11px] text-neutral-500">Max ASA Y (s)</span>
               <input
                 type="number"
                 step="0.5"
+                disabled={!cfg.targets.asa.enabled}
                 value={cfg.targets.asa.maxSec}
                 onChange={(e) => patchTargets({ asa: { ...cfg.targets.asa, maxSec: Number(e.target.value) } })}
-                className={inputCls}
+                className={`${inputCls} disabled:bg-neutral-100`}
               />
             </div>
             <label className="flex items-center gap-2 text-[11px] text-neutral-600">
@@ -107,6 +111,9 @@ export const TargetsConfigView: React.FC<{
               />
               Include abandoned waits
             </label>
+            <p className="text-[10px] text-neutral-500">
+              Default OFF (report-only KPI). When enabled, Daily &amp; Interval floors reuse this limit.
+            </p>
           </div>
 
           {/* Ans % */}
@@ -191,7 +198,7 @@ export const TargetsConfigView: React.FC<{
               </label>
               <span className="rounded bg-black px-2 py-0.5 text-[10px] font-semibold text-white">Overall: Always ON</span>
             </div>
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-2 gap-2">
               <div>
                 <span className="block text-[11px] text-neutral-500">Floor SLA (%)</span>
                 <input
@@ -200,18 +207,6 @@ export const TargetsConfigView: React.FC<{
                   value={cfg.levels.dailyFloor.slaPct}
                   onChange={(e) =>
                     patchLevels({ dailyFloor: { ...cfg.levels.dailyFloor, slaPct: Number(e.target.value) } })
-                  }
-                  className={`${inputCls} disabled:bg-neutral-100`}
-                />
-              </div>
-              <div>
-                <span className="block text-[11px] text-neutral-500">Floor ASA (s)</span>
-                <input
-                  type="number"
-                  disabled={!cfg.levels.dailyFloor.enabled}
-                  value={cfg.levels.dailyFloor.asaMaxSec}
-                  onChange={(e) =>
-                    patchLevels({ dailyFloor: { ...cfg.levels.dailyFloor, asaMaxSec: Number(e.target.value) } })
                   }
                   className={`${inputCls} disabled:bg-neutral-100`}
                 />
@@ -229,6 +224,9 @@ export const TargetsConfigView: React.FC<{
                 />
               </div>
             </div>
+            <p className="text-[10px] text-neutral-500">
+              Uses Answer threshold T={cfg.targets.sla.thresholdSec}s{cfg.targets.asa.enabled ? ` and Max ASA <= ${cfg.targets.asa.maxSec}s` : ' (ASA report-only)'}.
+            </p>
           </div>
 
           <div className="rounded-lg border border-neutral-200 p-4 space-y-3">
@@ -241,9 +239,9 @@ export const TargetsConfigView: React.FC<{
                 }
                 className="accent-[var(--sq-red)]"
               />
-              {cfg.slotMinutes}-min Interval Floor (mean across replications)
+              {cfg.slotMinutes}-min Interval Floor (pooled across replications)
             </label>
-            <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+            <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div>
                 <span className="block text-[11px] text-neutral-500">SLA (%)</span>
                 <input
@@ -252,18 +250,6 @@ export const TargetsConfigView: React.FC<{
                   value={cfg.levels.intervalFloor.slaPct}
                   onChange={(e) =>
                     patchLevels({ intervalFloor: { ...cfg.levels.intervalFloor, slaPct: Number(e.target.value) } })
-                  }
-                  className={`${inputCls} disabled:bg-neutral-100`}
-                />
-              </div>
-              <div>
-                <span className="block text-[11px] text-neutral-500">ASA (s)</span>
-                <input
-                  type="number"
-                  disabled={!cfg.levels.intervalFloor.enabled}
-                  value={cfg.levels.intervalFloor.asaMaxSec}
-                  onChange={(e) =>
-                    patchLevels({ intervalFloor: { ...cfg.levels.intervalFloor, asaMaxSec: Number(e.target.value) } })
                   }
                   className={`${inputCls} disabled:bg-neutral-100`}
                 />
@@ -281,9 +267,10 @@ export const TargetsConfigView: React.FC<{
                 />
               </div>
               <div>
-                <span className="block text-[11px] text-neutral-500">Min Vol</span>
+                <span className="block text-[11px] text-neutral-500">Min Offered / Slot</span>
                 <input
                   type="number"
+                  min={1}
                   disabled={!cfg.levels.intervalFloor.enabled}
                   value={cfg.levels.intervalFloor.minVolumeToQualify}
                   onChange={(e) =>
@@ -298,6 +285,8 @@ export const TargetsConfigView: React.FC<{
                 <span className="block text-[11px] text-neutral-500">Pass Share (%)</span>
                 <input
                   type="number"
+                  min={0}
+                  max={100}
                   disabled={!cfg.levels.intervalFloor.enabled}
                   value={cfg.levels.intervalFloor.minPassSharePct}
                   onChange={(e) =>
@@ -309,6 +298,9 @@ export const TargetsConfigView: React.FC<{
                 />
               </div>
             </div>
+            <p className="text-[10px] text-neutral-500">
+              Minimum offered calls per slot to qualify (default 5); evaluated on pooled replications (total in-SLA / total answered across reps). Uses T={cfg.targets.sla.thresholdSec}s{cfg.targets.asa.enabled ? ` and Max ASA <= ${cfg.targets.asa.maxSec}s` : ' (ASA report-only)'}.
+            </p>
           </div>
         </div>
       </div>

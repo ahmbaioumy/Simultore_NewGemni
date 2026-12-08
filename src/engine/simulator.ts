@@ -9,6 +9,7 @@ import {
   RosterResult,
   SeatShiftBlock,
   buildGreedyRoster,
+  computeContiguous247Flags,
   computeMinFloorSeatsLowerBound,
   getEligibleStartModMinSet,
 } from './roster';
@@ -148,8 +149,31 @@ export interface IntervalAggregated {
   longestWaitSec: KpiStat;
   avgQueue: KpiStat;
   maxQueue: KpiStat;
+  pooledOffered: number;
+  pooledAnswered: number;
+  pooledInSla: number;
+  pooledSlaPct: number;
+  pooledAnsPct: number;
+  pooledAsaSec: number;
   qualifiesForFloor: boolean;
   passesIntervalFloor: boolean;
+}
+
+export interface InfeasibleSlotDetail {
+  date: string;
+  interval: string;
+  pooledSlaPct: number;
+  floorSlaPct: number;
+  pooledAnsPct: number;
+  floorAnsPct: number;
+  pooledAsaSec: number;
+  offeredMean: number;
+  pooledOffered: number;
+  pooledAnswered: number;
+  pooledInSla: number;
+  coverage: number;
+  qualifiesForFloor: boolean;
+  reason: string;
 }
 
 export interface SeatDayAggregated {
@@ -261,6 +285,7 @@ export interface SizingSearchResult {
   searchCases: CaseEvaluation[];
   finalCase: CaseEvaluation | null;
   log: string[];
+  infeasibleWorstSlots?: InfeasibleSlotDetail[];
 }
 
 function isoToDayNum(iso: string): number {
@@ -574,6 +599,8 @@ export function simulateSingleReplication(
   const pickRule = cfg.sim.idleSeatPickRule;
   const deprioritisePast = cfg.sim.deprioritisePastDeadTime;
 
+  const contToNext = computeContiguous247Flags(demand.windows);
+
   // Map window start/end seconds and global slot offsets
   const winStartSec = new Float64Array(W);
   const winEndSec = new Float64Array(W);
@@ -643,9 +670,9 @@ export function simulateSingleReplication(
     dayStaffedSec[wi] = dStaff;
   }
 
-  // Helper: split [t1, t2] across window wi's slots
+  // Helper: split [t1, t2] across window wi (and any subsequent contiguous windows)
   const addTimeInterval = (
-    wi: number,
+    blockWi: number,
     seatIdx: number,
     t1: number,
     t2: number,
@@ -653,35 +680,51 @@ export function simulateSingleReplication(
   ) => {
     if (t2 <= t1 + 1e-12) return;
     const dur = t2 - t1;
-    const sdIdx = seatIdx * W + wi;
+    const sdIdx = seatIdx * W + blockWi;
     if (kind === 'H') {
-      dayHandledSec[wi] += dur;
       seatDayHandled[sdIdx] += dur;
     } else if (kind === 'V') {
-      dayAvailableSec[wi] += dur;
       seatDayAvailable[sdIdx] += dur;
     } else {
-      dayUnavailableSec[wi] += dur;
       seatDayUnavailable[sdIdx] += dur;
     }
 
-    const ws = winStartSec[wi];
-    const wSlotCount = demand.windows[wi].slotCount;
-    const off = winSlotOffset[wi];
-    let sIdx = Math.floor((t1 - ws) / slotSec);
-    if (sIdx < 0) sIdx = 0;
+    let wIdx = blockWi;
     let cur = t1;
-    while (cur < t2 - 1e-12 && sIdx < wSlotCount) {
-      const slotEnd = ws + (sIdx + 1) * slotSec;
-      const segEnd = t2 < slotEnd ? t2 : slotEnd;
-      const segDur = segEnd - cur;
-      if (segDur > 0) {
-        if (kind === 'H') slotHandledSec[off + sIdx] += segDur;
-        else if (kind === 'V') slotAvailableSec[off + sIdx] += segDur;
-        else slotUnavailableSec[off + sIdx] += segDur;
+    while (cur < t2 - 1e-12 && wIdx < W) {
+      const ws = winStartSec[wIdx];
+      const we = winEndSec[wIdx];
+      if (cur >= we - 1e-12) {
+        wIdx++;
+        continue;
       }
-      cur = segEnd;
-      sIdx++;
+      const winEndT = t2 < we ? t2 : we;
+      const winDur = winEndT - cur;
+      if (winDur > 0) {
+        if (kind === 'H') dayHandledSec[wIdx] += winDur;
+        else if (kind === 'V') dayAvailableSec[wIdx] += winDur;
+        else dayUnavailableSec[wIdx] += winDur;
+
+        const wSlotCount = demand.windows[wIdx].slotCount;
+        const off = winSlotOffset[wIdx];
+        let sIdx = Math.floor((cur - ws) / slotSec);
+        if (sIdx < 0) sIdx = 0;
+        let sCur = cur;
+        while (sCur < winEndT - 1e-12 && sIdx < wSlotCount) {
+          const slotEnd = ws + (sIdx + 1) * slotSec;
+          const segEnd = winEndT < slotEnd ? winEndT : slotEnd;
+          const segDur = segEnd - sCur;
+          if (segDur > 0) {
+            if (kind === 'H') slotHandledSec[off + sIdx] += segDur;
+            else if (kind === 'V') slotAvailableSec[off + sIdx] += segDur;
+            else slotUnavailableSec[off + sIdx] += segDur;
+          }
+          sCur = segEnd;
+          sIdx++;
+        }
+      }
+      cur = winEndT;
+      wIdx++;
     }
   };
 
@@ -728,6 +771,55 @@ export function simulateSingleReplication(
     return qHead;
   };
 
+  // Precompute continuous shift chains across 24/7 midnight boundaries
+  const B = roster.blocks.length;
+  const nextContBlockIdx = new Int32Array(B).fill(-1);
+  const isContContinuation = new Uint8Array(B);
+  const blockChainEndSec = new Float64Array(B);
+  const blockChainEndIsContMidnight = new Uint8Array(B);
+  const blockPosInSeatIdx = new Int32Array(B);
+
+  const blocksBySeatIdx: number[][] = Array.from({ length: N }, () => []);
+  for (let bi = 0; bi < B; bi++) {
+    blocksBySeatIdx[roster.blocks[bi].seatIndex].push(bi);
+  }
+  const isAtContMidnightEnd = (endSec: number, startWi: number): boolean => {
+    for (let wi = startWi; wi < W; wi++) {
+      if (contToNext[wi] === 1 && Math.abs(endSec - winEndSec[wi]) < 1e-6) return true;
+      if (winEndSec[wi] > endSec + 1e-6) break;
+    }
+    return false;
+  };
+  for (let s = 0; s < N; s++) {
+    const list = blocksBySeatIdx[s];
+    list.sort((a, b) => roster.blocks[a].startSec - roster.blocks[b].startSec);
+    for (let i = 0; i < list.length; i++) {
+      blockPosInSeatIdx[list[i]] = i;
+    }
+    for (let i = 0; i < list.length - 1; i++) {
+      const bi = list[i];
+      const biNext = list[i + 1];
+      const b = roster.blocks[bi];
+      const bNext = roster.blocks[biNext];
+      if (Math.abs(bNext.startSec - b.endSec) < 1e-6 && isAtContMidnightEnd(b.endSec, b.windowIndex)) {
+        nextContBlockIdx[bi] = biNext;
+        isContContinuation[biNext] = 1;
+      }
+    }
+    for (let i = list.length - 1; i >= 0; i--) {
+      const bi = list[i];
+      const nxt = nextContBlockIdx[bi];
+      if (nxt >= 0) {
+        blockChainEndSec[bi] = blockChainEndSec[nxt];
+        blockChainEndIsContMidnight[bi] = blockChainEndIsContMidnight[nxt];
+      } else {
+        const b = roster.blocks[bi];
+        blockChainEndSec[bi] = b.endSec;
+        blockChainEndIsContMidnight[bi] = isAtContMidnightEnd(b.endSec, b.windowIndex) ? 1 : 0;
+      }
+    }
+  }
+
   // Seat state
   const seatOnShift = new Uint8Array(N);
   const seatBusy = new Uint8Array(N);
@@ -735,22 +827,28 @@ export function simulateSingleReplication(
   const seatBlockedSince = new Float64Array(N).fill(-1);
   const seatShiftEnd = new Float64Array(N);
   const seatWinIdx = new Int32Array(N).fill(-1);
+  const seatBlockIdx = new Int32Array(N).fill(-1);
+  const seatEndIsContMidnight = new Uint8Array(N);
   let currentSeatsOnShift = 0;
   let peakSeatsOnShift = 0;
 
   // Build EventHeap
-  const heap = new EventHeap(numCalls + roster.blocks.length * 2 + W + 64);
+  const heap = new EventHeap(numCalls + B * 2 + W + 64);
 
-  // Schedule shift blocks (store block index in target)
-  for (let bi = 0; bi < roster.blocks.length; bi++) {
+  // Schedule shift blocks (store block index in target; skip EV_SHIFT_END when continuing across 24:00)
+  for (let bi = 0; bi < B; bi++) {
     const b = roster.blocks[bi];
     heap.push(b.startSec, EV_SHIFT_START, bi);
-    heap.push(b.endSec, EV_SHIFT_END, bi);
+    if (nextContBlockIdx[bi] < 0) {
+      heap.push(b.endSec, EV_SHIFT_END, bi);
+    }
   }
 
-  // Schedule window closes
+  // Schedule window closes only where next day is NOT continuously open 00:00-24:00
   for (let wi = 0; wi < W; wi++) {
-    heap.push(winEndSec[wi], EV_WINDOW_CLOSE, wi);
+    if (!contToNext[wi]) {
+      heap.push(winEndSec[wi], EV_WINDOW_CLOSE, wi);
+    }
   }
 
   // Schedule all arrivals (already sorted per slot, push all)
@@ -819,6 +917,7 @@ export function simulateSingleReplication(
   };
 
   const assignCallToSeat = (c: number, s: number, now: number) => {
+    const curBi = seatBlockIdx[s];
     const wi = seatWinIdx[s];
     const idleStart = seatIdleSince[s];
     const blkStart = seatBlockedSince[s];
@@ -832,7 +931,18 @@ export function simulateSingleReplication(
     seatBusy[s] = 1;
 
     const h = calls.handle[c];
-    addTimeInterval(wi, s, now, now + h, 'H');
+    const callEnd = now + h;
+    const seatList = blocksBySeatIdx[s];
+    const startPos = curBi >= 0 ? blockPosInSeatIdx[curBi] : 0;
+    for (let p = startPos; p < seatList.length; p++) {
+      const bObj = roster.blocks[seatList[p]];
+      if (bObj.startSec >= callEnd - 1e-12) break;
+      const segS = now > bObj.startSec ? now : bObj.startSec;
+      const segE = callEnd < bObj.endSec ? callEnd : bObj.endSec;
+      if (segE > segS + 1e-12) {
+        addTimeInterval(bObj.windowIndex, s, segS, segE, 'H');
+      }
+    }
     seatDayCalls[s * W + wi] += 1;
 
     const wait = now - calls.arrival[c];
@@ -842,7 +952,7 @@ export function simulateSingleReplication(
     calls.seatIndex[c] = s;
     calls.outcome[c] = inSla ? OUTCOME_ANSWERED_IN_SLA : OUTCOME_ANSWERED_LATE;
 
-    heap.push(now + h, EV_SERVICE_END, s);
+    heap.push(callEnd, EV_SERVICE_END, s);
   };
 
   // Section 6: Exact Dispatch Procedure (run after EVERY event: arrival, service end, shift start, abandon)
@@ -857,7 +967,7 @@ export function simulateSingleReplication(
 
       for (let s = 0; s < N; s++) {
         if (!seatOnShift[s] || seatBusy[s]) continue;
-        if (now + headHandle <= seatShiftEnd[s]) {
+        if (now + headHandle <= seatShiftEnd[s] || seatEndIsContMidnight[s]) {
           if (pickRule === 'lowest_index') {
             if (bestSeat < 0) {
               bestSeat = s;
@@ -892,21 +1002,49 @@ export function simulateSingleReplication(
     if (ev.type === EV_SERVICE_END) {
       const s = ev.target;
       seatBusy[s] = 0;
-      seatIdleSince[s] = now;
-      seatBlockedSince[s] = -1;
+      if (seatOnShift[s]) {
+        seatIdleSince[s] = now;
+        seatBlockedSince[s] = -1;
+      }
       dispatch(now);
     } else if (ev.type === EV_SHIFT_START) {
-      const b: SeatShiftBlock = roster.blocks[ev.target];
+      const bi = ev.target;
+      const b: SeatShiftBlock = roster.blocks[bi];
       const s = b.seatIndex;
-      seatOnShift[s] = 1;
-      seatBusy[s] = 0;
-      seatIdleSince[s] = now;
-      seatBlockedSince[s] = -1;
-      seatShiftEnd[s] = b.endSec;
-      seatWinIdx[s] = b.windowIndex;
-      currentSeatsOnShift++;
-      if (currentSeatsOnShift > peakSeatsOnShift) peakSeatsOnShift = currentSeatsOnShift;
-      dispatch(now);
+      if (isContContinuation[bi]) {
+        // Atomic handoff at 24:00 across contiguous 24/7 boundary
+        const prevWi = seatWinIdx[s];
+        if (!seatBusy[s] && prevWi >= 0) {
+          const idleStart = seatIdleSince[s];
+          const blkStart = seatBlockedSince[s];
+          if (blkStart >= 0) {
+            addTimeInterval(prevWi, s, idleStart, blkStart, 'V');
+            addTimeInterval(prevWi, s, blkStart, now, 'U');
+          } else {
+            addTimeInterval(prevWi, s, idleStart, now, 'V');
+          }
+          seatIdleSince[s] = now;
+        }
+        seatBlockedSince[s] = -1;
+        seatBlockIdx[s] = bi;
+        seatWinIdx[s] = b.windowIndex;
+        seatShiftEnd[s] = blockChainEndSec[bi];
+        seatEndIsContMidnight[s] = blockChainEndIsContMidnight[bi];
+        dispatch(now);
+      } else {
+        seatOnShift[s] = 1;
+        if (!seatBusy[s]) {
+          seatIdleSince[s] = now;
+        }
+        seatBlockedSince[s] = -1;
+        seatBlockIdx[s] = bi;
+        seatShiftEnd[s] = blockChainEndSec[bi];
+        seatEndIsContMidnight[s] = blockChainEndIsContMidnight[bi];
+        seatWinIdx[s] = b.windowIndex;
+        currentSeatsOnShift++;
+        if (currentSeatsOnShift > peakSeatsOnShift) peakSeatsOnShift = currentSeatsOnShift;
+        dispatch(now);
+      }
     } else if (ev.type === EV_ARRIVAL) {
       const c = ev.target;
       const wi = calls.windowIdx[c];
@@ -941,17 +1079,20 @@ export function simulateSingleReplication(
       const b: SeatShiftBlock = roster.blocks[ev.target];
       const s = b.seatIndex;
       const wi = b.windowIndex;
-      const idleStart = seatIdleSince[s];
-      const blkStart = seatBlockedSince[s];
-      if (blkStart >= 0) {
-        addTimeInterval(wi, s, idleStart, blkStart, 'V');
-        addTimeInterval(wi, s, blkStart, now, 'U');
-      } else {
-        addTimeInterval(wi, s, idleStart, now, 'V');
+      if (!seatBusy[s]) {
+        const idleStart = seatIdleSince[s];
+        const blkStart = seatBlockedSince[s];
+        if (blkStart >= 0) {
+          addTimeInterval(wi, s, idleStart, blkStart, 'V');
+          addTimeInterval(wi, s, blkStart, now, 'U');
+        } else {
+          addTimeInterval(wi, s, idleStart, now, 'V');
+        }
       }
       seatOnShift[s] = 0;
-      seatBusy[s] = 0;
+      seatBlockIdx[s] = -1;
       seatBlockedSince[s] = -1;
+      seatEndIsContMidnight[s] = 0;
       currentSeatsOnShift--;
     } else if (ev.type === EV_WINDOW_CLOSE) {
       const wi = ev.target;
@@ -1269,7 +1410,7 @@ export function evaluateSeatCount(
     let dayPass = true;
     if (cfg.levels.dailyFloor.enabled) {
       if (cfg.targets.sla.enabled && slaStat.mean < cfg.levels.dailyFloor.slaPct) dayPass = false;
-      if (cfg.targets.asa.enabled && asaStat.mean > cfg.levels.dailyFloor.asaMaxSec) dayPass = false;
+      if (cfg.targets.asa.enabled && asaStat.mean > cfg.targets.asa.maxSec) dayPass = false;
       if (cfg.targets.ans.enabled && cfg.targets.patience.mode !== 'none' && ansStat.mean < cfg.levels.dailyFloor.ansMinPct) dayPass = false;
     }
 
@@ -1315,12 +1456,29 @@ export function evaluateSeatCount(
       const asaStat = sStat((o) => (o.slotAsaCount[idx] > 0 ? o.slotAsaSum[idx] / o.slotAsaCount[idx] : 0));
       const ansStat = sStat((o) => (o.slotOffered[idx] > 0 ? (o.slotAnswered[idx] / o.slotOffered[idx]) * 100 : 100));
 
+      let poolInSla = 0;
+      let poolAnswered = 0;
+      let poolOffered = 0;
+      let poolAsaSum = 0;
+      let poolAsaCount = 0;
+      for (let r = 0; r < repOutputs.length; r++) {
+        const o = repOutputs[r];
+        poolInSla += o.slotInSla[idx];
+        poolAnswered += o.slotAnswered[idx];
+        poolOffered += o.slotOffered[idx];
+        poolAsaSum += o.slotAsaSum[idx];
+        poolAsaCount += o.slotAsaCount[idx];
+      }
+      const pooledSlaPct = poolAnswered > 0 ? (poolInSla / poolAnswered) * 100 : 100;
+      const pooledAnsPct = poolOffered > 0 ? (poolAnswered / poolOffered) * 100 : 100;
+      const pooledAsaSec = poolAsaCount > 0 ? poolAsaSum / poolAsaCount : 0;
+
       const qualifies = offeredStat.mean >= cfg.levels.intervalFloor.minVolumeToQualify;
       let intPass = true;
       if (qualifies && cfg.levels.intervalFloor.enabled) {
-        if (cfg.targets.sla.enabled && slaStat.mean < cfg.levels.intervalFloor.slaPct) intPass = false;
-        if (cfg.targets.asa.enabled && asaStat.mean > cfg.levels.intervalFloor.asaMaxSec) intPass = false;
-        if (cfg.targets.ans.enabled && cfg.targets.patience.mode !== 'none' && ansStat.mean < cfg.levels.intervalFloor.ansMinPct) intPass = false;
+        if (cfg.targets.sla.enabled && pooledSlaPct < cfg.levels.intervalFloor.slaPct) intPass = false;
+        if (cfg.targets.asa.enabled && pooledAsaSec > cfg.targets.asa.maxSec) intPass = false;
+        if (cfg.targets.ans.enabled && cfg.targets.patience.mode !== 'none' && pooledAnsPct < cfg.levels.intervalFloor.ansMinPct) intPass = false;
         intervalFloorQualifyingCount++;
         if (intPass) intervalFloorPassingCount++;
       }
@@ -1350,6 +1508,12 @@ export function evaluateSeatCount(
         longestWaitSec: sStat((o) => o.slotLongestWait[idx]),
         avgQueue: sStat((o) => o.slotQueueArea[idx] / slotSec),
         maxQueue: sStat((o) => o.slotMaxQueue[idx]),
+        pooledOffered: poolOffered,
+        pooledAnswered: poolAnswered,
+        pooledInSla: poolInSla,
+        pooledSlaPct,
+        pooledAnsPct,
+        pooledAsaSec,
         qualifiesForFloor: qualifies,
         passesIntervalFloor: intPass,
       });
@@ -1534,16 +1698,16 @@ export function evaluateSeatCount(
     }
     if (cfg.targets.asa.enabled) {
       const worst = byDay.reduce((a, b) => (b.asaSec.mean > a.asaSec.mean ? b : a));
-      const slack = cfg.levels.dailyFloor.asaMaxSec - worst.asaSec.mean;
+      const slack = cfg.targets.asa.maxSec - worst.asaSec.mean;
       targetChecks.push({
         level: 'Daily Floor',
         metric: 'ASA (s)',
-        targetDesc: `All days <= ${cfg.levels.dailyFloor.asaMaxSec}s (worst: ${worst.displayDate})`,
+        targetDesc: `All days <= ${cfg.targets.asa.maxSec}s (worst: ${worst.displayDate})`,
         achievedMean: worst.asaSec.mean,
         ciLow: worst.asaSec.ciLow,
         ciHigh: worst.asaSec.ciHigh,
         slack,
-        normSlack: slack / Math.max(1, cfg.levels.dailyFloor.asaMaxSec),
+        normSlack: slack / Math.max(1, cfg.targets.asa.maxSec),
         passed: slack >= 0,
         isBinding: false,
       });
@@ -1693,6 +1857,97 @@ export function evaluateSeatCount(
     intervalFloorQualifyingCount,
     intervalFloorPassingCount,
     intervalFloorPassSharePct,
+  };
+}
+
+export function buildInfeasibleDiagnostic(
+  evalCase: CaseEvaluation | null,
+  cfg: AppConfig
+): { message: string; worstSlots: InfeasibleSlotDetail[] } {
+  const cap = cfg.seats.maxSeatsCap;
+  if (!evalCase) {
+    return {
+      message: `Infeasible within max seats cap (${cap}).`,
+      worstSlots: [],
+    };
+  }
+
+  const failedChecks = evalCase.targetChecks
+    .filter((tc) => !tc.passed)
+    .map((tc) => `${tc.level} ${tc.metric} (${tc.targetDesc}, achieved ${tc.achievedMean.toFixed(1)})`);
+
+  const slaFloor = cfg.levels.intervalFloor.slaPct;
+  const ansFloor = cfg.levels.intervalFloor.ansMinPct;
+  const asaLimit = cfg.targets.asa.maxSec;
+  const hasPatience = cfg.targets.patience.mode !== 'none';
+
+  const qual = evalCase.byInterval.filter((r) => r.qualifiesForFloor);
+  const pool = qual.length > 0 ? qual : evalCase.byInterval.filter((r) => r.offered.mean > 0);
+
+  const scored = pool.map((r) => {
+    const slaDef = cfg.targets.sla.enabled ? Math.max(0, slaFloor - r.pooledSlaPct) : 0;
+    const ansDef = cfg.targets.ans.enabled && hasPatience ? Math.max(0, ansFloor - r.pooledAnsPct) : 0;
+    const asaDef = cfg.targets.asa.enabled ? Math.max(0, r.pooledAsaSec - asaLimit) : 0;
+    const severity = slaDef + ansDef + asaDef;
+
+    const causes: string[] = [];
+    if (cfg.targets.sla.enabled && r.pooledSlaPct < slaFloor) {
+      causes.push(`SL ${r.pooledSlaPct.toFixed(1)}% < ${slaFloor}% (${r.pooledInSla}/${r.pooledAnswered} in SLA)`);
+    }
+    if (cfg.targets.ans.enabled && hasPatience && r.pooledAnsPct < ansFloor) {
+      causes.push(`Ans ${r.pooledAnsPct.toFixed(1)}% < ${ansFloor}%`);
+    }
+    if (cfg.targets.asa.enabled && r.pooledAsaSec > asaLimit) {
+      causes.push(`ASA ${r.pooledAsaSec.toFixed(1)}s > ${asaLimit}s`);
+    }
+    if (causes.length === 0) {
+      causes.push(`Pooled SL ${r.pooledSlaPct.toFixed(1)}% (${r.pooledInSla}/${r.pooledAnswered} in SLA)`);
+    }
+    if (r.coverage === 0 && r.offered.mean > 0) {
+      causes.push(`0 seats scheduled vs avg ${r.offered.mean.toFixed(1)} calls/rep`);
+    } else {
+      causes.push(`${r.coverage} seat(s) vs avg ${r.offered.mean.toFixed(1)} calls/rep (AHT ${r.plannedAht.toFixed(0)}s)`);
+    }
+
+    return {
+      severity,
+      detail: {
+        date: r.displayDate,
+        interval: r.intervalLabel,
+        pooledSlaPct: r.pooledSlaPct,
+        floorSlaPct: slaFloor,
+        pooledAnsPct: r.pooledAnsPct,
+        floorAnsPct: ansFloor,
+        pooledAsaSec: r.pooledAsaSec,
+        offeredMean: r.offered.mean,
+        pooledOffered: r.pooledOffered,
+        pooledAnswered: r.pooledAnswered,
+        pooledInSla: r.pooledInSla,
+        coverage: r.coverage,
+        qualifiesForFloor: r.qualifiesForFloor,
+        reason: causes.join('; '),
+      } as InfeasibleSlotDetail,
+    };
+  });
+
+  scored.sort((a, b) => {
+    if (Math.abs(b.severity - a.severity) > 1e-6) return b.severity - a.severity;
+    return a.detail.pooledSlaPct - b.detail.pooledSlaPct;
+  });
+
+  const worstSlots = scored.slice(0, 3).map((x) => x.detail);
+  const worstSummary =
+    worstSlots.length > 0
+      ? ` Worst slots at ${evalCase.seats} seats: ${worstSlots
+          .map((w) => `${w.date} ${w.interval} [${w.reason}]`)
+          .join(' | ')}`
+      : '';
+
+  return {
+    message: `Infeasible within max seats cap (${cap}) at ${evalCase.seats} seats${
+      failedChecks.length > 0 ? ` — failing: ${failedChecks.join(', ')}` : ''
+    }.${worstSummary}`,
+    worstSlots,
   };
 }
 
@@ -1862,16 +2117,21 @@ export function runMinimumSeatSearch(
   }
 
   let passingP: number | null = null;
+  let lastTestedEval: CaseEvaluation = resN0;
   if (resN0.passed) {
     passingP = n0;
   } else {
-    // 2. Ascend: N0 + offset, then + increment
+    // 2. Ascend: N0 + offset, then + increment (and ensure maxSeatsCap itself is checked)
     let cur = n0 + cfg.sim.ascentFirstOffset;
+    if (cur > cfg.seats.maxSeatsCap && n0 < cfg.seats.maxSeatsCap) {
+      cur = cfg.seats.maxSeatsCap;
+    }
     while (cur <= cfg.seats.maxSeatsCap) {
       if (shouldCancel?.()) {
         return { status: 'CANCELLED', message: 'Cancelled by user.', n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log };
       }
       const r = evalMemo(cur, 'ascend');
+      lastTestedEval = r;
       if (!r.auditPassed) {
         return { status: 'INVALID_AUDIT', message: `Roster audit failed at ${cur} seats.`, n0, totalWorkloadHours: demand.totalWorkloadHours, openDays: demand.openDays, effectiveDPerDay, acceptedSeats: null, requiredProductiveHours: 0, headroomHours: 0, searchCases, finalCase: null, log };
       }
@@ -1879,14 +2139,21 @@ export function runMinimumSeatSearch(
         passingP = cur;
         break;
       }
-      cur += cfg.sim.ascentIncrement;
+      const nextCur = cur + cfg.sim.ascentIncrement;
+      if (nextCur > cfg.seats.maxSeatsCap && cur < cfg.seats.maxSeatsCap) {
+        cur = cfg.seats.maxSeatsCap;
+      } else {
+        cur = nextCur;
+      }
     }
   }
 
   if (passingP === null) {
+    const diag = buildInfeasibleDiagnostic(lastTestedEval, cfg);
+    log.push(diag.message);
     return {
       status: 'INFEASIBLE',
-      message: `Infeasible within max seats cap (${cfg.seats.maxSeatsCap}).`,
+      message: diag.message,
       n0,
       totalWorkloadHours: demand.totalWorkloadHours,
       openDays: demand.openDays,
@@ -1897,6 +2164,7 @@ export function runMinimumSeatSearch(
       searchCases,
       finalCase: null,
       log,
+      infeasibleWorstSlots: diag.worstSlots,
     };
   }
 
@@ -1963,13 +2231,16 @@ export function runMinimumSeatSearch(
     }
 
     log.push(`Final run failed at ${bestN} seats; increasing to ${bestN + 1} and repeating verification.`);
+    lastTestedEval = fin;
     bestN++;
   }
 
   if (!finalCase) {
+    const diag = buildInfeasibleDiagnostic(lastTestedEval, cfg);
+    log.push(diag.message);
     return {
       status: 'INFEASIBLE',
-      message: `Infeasible within max seats cap (${cfg.seats.maxSeatsCap}) during final verification.`,
+      message: diag.message,
       n0,
       totalWorkloadHours: demand.totalWorkloadHours,
       openDays: demand.openDays,
@@ -1980,6 +2251,7 @@ export function runMinimumSeatSearch(
       searchCases,
       finalCase: null,
       log,
+      infeasibleWorstSlots: diag.worstSlots,
     };
   }
 

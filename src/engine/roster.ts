@@ -39,6 +39,25 @@ function isoToDayNum(iso: string): number {
   return Math.floor(Date.parse(iso + 'T00:00:00Z') / 86400000);
 }
 
+export function computeContiguous247Flags(windows: WindowInstance[]): Uint8Array {
+  const W = windows.length;
+  const contToNext = new Uint8Array(W);
+  for (let wi = 0; wi < W - 1; wi++) {
+    const a = windows[wi];
+    const b = windows[wi + 1];
+    if (
+      a.openMin === 0 &&
+      a.closeMin === 1440 &&
+      b.openMin === 0 &&
+      b.closeMin === 1440 &&
+      isoToDayNum(b.dateStr) === isoToDayNum(a.dateStr) + 1
+    ) {
+      contToNext[wi] = 1;
+    }
+  }
+  return contToNext;
+}
+
 export function parseEligibleIntervalsCsv(
   text: string,
   slotMinutes: number,
@@ -156,24 +175,15 @@ export function buildGreedyRoster(
     };
   }
 
+  const W = windows.length;
+  const contToNext = computeContiguous247Flags(windows);
+  const hasAnyContinuousSpan = contToNext.some((v) => v === 1);
+
   const epochDayNum = isoToDayNum(windows[0].dateStr);
   const blocks: SeatShiftBlock[] = [];
-  const coverageByWindow: number[][] = [];
-  const demandByWindow: number[][] = [];
-  const auditErrors: string[] = [];
-  const floorAuditErrors: string[] = [];
-
-  // Per-seat state for non-overlap and per-clock-day productive-hours cap
-  const seatPrevEndMin = new Float64Array(seatCount).fill(-1e12);
-  const seatClockDaySlots: Array<Map<number, number>> = Array.from({ length: seatCount }, () => new Map());
-
-  for (let wi = 0; wi < windows.length; wi++) {
-    const w = windows[wi];
-    const openDayNum = isoToDayNum(w.dateStr);
-    const L = Math.min(targetL, w.slotCount);
-    const coverage = new Array<number>(w.slotCount).fill(0);
+  const coverageByWindow: number[][] = windows.map((w) => new Array<number>(w.slotCount).fill(0));
+  const demandByWindow: number[][] = windows.map((w) => {
     const dem = new Array<number>(w.slotCount).fill(0);
-
     for (let s = 0; s < w.slotCount; s++) {
       const a = (w.slotVol[s] * w.slotAht[s]) / slotSec;
       if (cfg.sim.demandCurveMode === 'erlang') {
@@ -183,151 +193,212 @@ export function buildGreedyRoster(
         dem[s] = a;
       }
     }
+    return dem;
+  });
+  const auditErrors: string[] = [];
+  const floorAuditErrors: string[] = [];
 
-    demandByWindow.push(dem);
+  // Helper to read/write (wi, offsetSlot) seamlessly across continuous 24/7 boundaries
+  const resolveSlot = (startWi: number, offsetSlot: number): { wi: number; slot: number } | null => {
+    let curWi = startWi;
+    let rem = offsetSlot;
+    while (curWi < W) {
+      const sc = windows[curWi].slotCount;
+      if (rem < sc) return { wi: curWi, slot: rem };
+      if (!contToNext[curWi]) return null;
+      rem -= sc;
+      curWi++;
+    }
+    return null;
+  };
 
-    for (let seatIdx = 0; seatIdx < seatCount; seatIdx++) {
-      // Gather all feasible starts for this seat & window
-      const candidates: Array<{ s: number; score: number }> = [];
-      for (let s = 0; s <= w.slotCount - L; s += gran) {
-        const startRelMin = w.openMin + s * slotMin;
-        const endRelMin = startRelMin + L * slotMin;
+  // Per-seat state for non-overlap and per-clock-day productive-hours cap
+  const seatPrevEndMin = new Float64Array(seatCount).fill(-1e12);
+  const seatClockDaySlots: Array<Map<number, number>> = Array.from({ length: seatCount }, () => new Map());
 
-        if (allowedStartModMin) {
-          const modMin = ((startRelMin % 1440) + 1440) % 1440;
-          if (!allowedStartModMin.has(modMin)) continue;
-        }
+  // When consecutive 24/7 windows span midnight, advance seats layer-by-layer across all windows
+  // so future windows do not look artificially unstaffed (cov=0) and pull extra shifts onto 23:30.
+  const assignSeatWindow = (wi: number, seatIdx: number) => {
+    const w = windows[wi];
+    const openDayNum = isoToDayNum(w.dateStr);
+    const L = Math.min(targetL, w.slotCount);
+    const coverage = coverageByWindow[wi];
+    const canCrossNext = contToNext[wi] === 1;
+    const maxStartSlot = canCrossNext ? w.slotCount - 1 : w.slotCount - L;
 
-        // Cross-midnight check when allowCross === false
-        if (!allowCross) {
-          const startClockDayOffset = Math.floor(startRelMin / 1440);
-          const endClockDayOffset = Math.floor((endRelMin - 1) / 1440);
-          if (startClockDayOffset !== endClockDayOffset) continue;
-        }
+    let spanSlotLimit = w.slotCount;
+    let spanWi = wi;
+    while (contToNext[spanWi]) {
+      spanWi++;
+      spanSlotLimit += windows[spanWi].slotCount;
+    }
 
-        const globalStartMin = (openDayNum - epochDayNum) * 1440 + startRelMin;
-        if (globalStartMin < seatPrevEndMin[seatIdx]) continue;
+    // Gather all feasible starts for this seat & window
+    const candidates: Array<{ s: number; score: number }> = [];
+    for (let s = 0; s <= maxStartSlot; s += gran) {
+      if (s + L > spanSlotLimit) break;
 
-        // Check per-clock-date cap <= targetL slots (<= D hours)
-        const clockCounts = new Map<number, number>();
-        let capOk = true;
-        for (let k = 0; k < L; k++) {
-          const slotRelMin = w.openMin + (s + k) * slotMin;
-          const clockDay = openDayNum + Math.floor(slotRelMin / 1440);
-          const cur = (seatClockDaySlots[seatIdx].get(clockDay) ?? 0) + (clockCounts.get(clockDay) ?? 0) + 1;
-          if (cur > targetL) {
-            capOk = false;
-            break;
-          }
-          clockCounts.set(clockDay, (clockCounts.get(clockDay) ?? 0) + 1);
-        }
-        if (!capOk) continue;
+      const startRelMin = w.openMin + s * slotMin;
+      const endRelMin = startRelMin + L * slotMin;
 
-        let score = 0;
-        for (let k = s; k < s + L; k++) {
-          score += dem[k] - coverage[k];
-        }
-        candidates.push({ s, score });
+      if (allowedStartModMin) {
+        const modMin = ((startRelMin % 1440) + 1440) % 1440;
+        if (!allowedStartModMin.has(modMin)) continue;
       }
 
-      if (candidates.length === 0) {
+      // Cross-midnight check when allowCross === false AND not a contiguous 24/7 boundary
+      if (!allowCross && !canCrossNext) {
+        const startClockDayOffset = Math.floor(startRelMin / 1440);
+        const endClockDayOffset = Math.floor((endRelMin - 1) / 1440);
+        if (startClockDayOffset !== endClockDayOffset) continue;
+      }
+
+      const globalStartMin = (openDayNum - epochDayNum) * 1440 + startRelMin;
+      if (globalStartMin < seatPrevEndMin[seatIdx]) continue;
+
+      // Check per-clock-date cap <= targetL slots (<= D hours)
+      const clockCounts = new Map<number, number>();
+      let capOk = true;
+      for (let k = 0; k < L; k++) {
+        const slotRelMin = w.openMin + (s + k) * slotMin;
+        const clockDay = openDayNum + Math.floor(slotRelMin / 1440);
+        const cur = (seatClockDaySlots[seatIdx].get(clockDay) ?? 0) + (clockCounts.get(clockDay) ?? 0) + 1;
+        if (cur > targetL) {
+          capOk = false;
+          break;
+        }
+        clockCounts.set(clockDay, (clockCounts.get(clockDay) ?? 0) + 1);
+      }
+      if (!capOk) continue;
+
+      let score = 0;
+      for (let k = s; k < s + L; k++) {
+        const pos = resolveSlot(wi, k);
+        if (pos) {
+          score += demandByWindow[pos.wi][pos.slot] - coverageByWindow[pos.wi][pos.slot];
+        }
+      }
+      candidates.push({ s, score });
+    }
+
+    if (candidates.length === 0) {
+      const hadSpillIntoToday = wi > 0 && contToNext[wi - 1] === 1 && (seatClockDaySlots[seatIdx].get(openDayNum) ?? 0) > 0;
+      if (!hadSpillIntoToday) {
         auditErrors.push(
           allowedStartModMin
             ? `Seat ${seatIdx + 1} has no eligible shift start on ${w.displayDate}.`
             : `Seat ${seatIdx + 1} has no feasible start on ${w.displayDate}.`
         );
-        continue;
       }
-
-      let bestStart = -1;
-
-      if (floorX > 0) {
-        let minCov = Infinity;
-        let k0 = -1;
-        for (let slot = 0; slot < w.slotCount; slot++) {
-          if (coverage[slot] < minCov) {
-            minCov = coverage[slot];
-            k0 = slot;
-          }
-        }
-        if (minCov < floorX && k0 >= 0) {
-          // Optimal line-interval-covering: cover earliest slot at lowest layer (minCov)
-          const covering = candidates.filter((c) => c.s <= k0 && c.s + L > k0);
-          if (covering.length > 0) {
-            let bestReach = -1;
-            let bestDemandScore = -Infinity;
-            for (const c of covering) {
-              const reach = Math.min(w.slotCount, c.s + L);
-              if (reach > bestReach || (reach === bestReach && c.score > bestDemandScore + 1e-12)) {
-                bestReach = reach;
-                bestDemandScore = c.score;
-                bestStart = c.s;
-              }
-            }
-          } else {
-            // Fallback when eligible-start gaps prevent covering k0: maximize floor deficit reduction, then workload
-            let bestFloorDef = -1;
-            let bestDemandScore = -Infinity;
-            for (const c of candidates) {
-              let fDef = 0;
-              for (let k = c.s; k < c.s + L; k++) {
-                if (coverage[k] < floorX) fDef += floorX - coverage[k];
-              }
-              if (fDef > bestFloorDef || (fDef === bestFloorDef && c.score > bestDemandScore + 1e-12)) {
-                bestFloorDef = fDef;
-                bestDemandScore = c.score;
-                bestStart = c.s;
-              }
-            }
-          }
-        }
-      }
-
-      if (bestStart < 0) {
-        let bestScore = -Infinity;
-        for (const c of candidates) {
-          if (c.score > bestScore + 1e-12) {
-            bestScore = c.score;
-            bestStart = c.s;
-          }
-        }
-      }
-
-      // Commit block
-      for (let k = bestStart; k < bestStart + L; k++) {
-        coverage[k] += 1;
-        const slotRelMin = w.openMin + k * slotMin;
-        const clockDay = openDayNum + Math.floor(slotRelMin / 1440);
-        seatClockDaySlots[seatIdx].set(clockDay, (seatClockDaySlots[seatIdx].get(clockDay) ?? 0) + 1);
-      }
-
-      const startRelMin = w.openMin + bestStart * slotMin;
-      const endRelMin = startRelMin + L * slotMin;
-      const globalStartMin = (openDayNum - epochDayNum) * 1440 + startRelMin;
-      const globalEndMin = (openDayNum - epochDayNum) * 1440 + endRelMin;
-      seatPrevEndMin[seatIdx] = globalEndMin;
-
-      const endMinMod = endRelMin % 1440;
-      const endTimeStr = endMinMod === 0 && endRelMin > startRelMin ? '24:00' : formatMinHHMM(endRelMin);
-
-      blocks.push({
-        seatIndex: seatIdx,
-        windowIndex: wi,
-        dateStr: w.dateStr,
-        displayDate: w.displayDate,
-        weekdayLabel: w.weekdayLabel,
-        startSlot: bestStart,
-        lengthSlots: L,
-        startTimeStr: formatMinHHMM(startRelMin),
-        endTimeStr,
-        startSec: globalStartMin * 60,
-        endSec: globalEndMin * 60,
-        scheduledSeconds: L * slotSec,
-        scheduledHours: (L * slotSec) / 3600,
-      });
+      return;
     }
 
-    coverageByWindow.push(coverage);
+    let bestStart = -1;
+
+    if (floorX > 0) {
+      let minCov = Infinity;
+      let k0 = -1;
+      for (let slot = 0; slot < w.slotCount; slot++) {
+        if (coverage[slot] < minCov) {
+          minCov = coverage[slot];
+          k0 = slot;
+        }
+      }
+      if (minCov < floorX && k0 >= 0) {
+        // Optimal line-interval-covering: cover earliest slot at lowest layer (minCov)
+        const covering = candidates.filter((c) => c.s <= k0 && c.s + L > k0);
+        if (covering.length > 0) {
+          let bestReach = -1;
+          let bestDemandScore = -Infinity;
+          for (const c of covering) {
+            const reach = Math.min(w.slotCount, c.s + L);
+            if (reach > bestReach || (reach === bestReach && c.score > bestDemandScore + 1e-12)) {
+              bestReach = reach;
+              bestDemandScore = c.score;
+              bestStart = c.s;
+            }
+          }
+        } else {
+          // Fallback when eligible-start gaps prevent covering k0: maximize floor deficit reduction, then workload
+          let bestFloorDef = -1;
+          let bestDemandScore = -Infinity;
+          for (const c of candidates) {
+            let fDef = 0;
+            for (let k = c.s; k < c.s + L; k++) {
+              const pos = resolveSlot(wi, k);
+              if (pos && coverageByWindow[pos.wi][pos.slot] < floorX) {
+                fDef += floorX - coverageByWindow[pos.wi][pos.slot];
+              }
+            }
+            if (fDef > bestFloorDef || (fDef === bestFloorDef && c.score > bestDemandScore + 1e-12)) {
+              bestFloorDef = fDef;
+              bestDemandScore = c.score;
+              bestStart = c.s;
+            }
+          }
+        }
+      }
+    }
+
+    if (bestStart < 0) {
+      let bestScore = -Infinity;
+      for (const c of candidates) {
+        if (c.score > bestScore + 1e-12) {
+          bestScore = c.score;
+          bestStart = c.s;
+        }
+      }
+    }
+
+    // Commit block (across wi and into wi+1 if spanning midnight)
+    for (let k = bestStart; k < bestStart + L; k++) {
+      const pos = resolveSlot(wi, k);
+      if (pos) {
+        coverageByWindow[pos.wi][pos.slot] += 1;
+      }
+      const slotRelMin = w.openMin + k * slotMin;
+      const clockDay = openDayNum + Math.floor(slotRelMin / 1440);
+      seatClockDaySlots[seatIdx].set(clockDay, (seatClockDaySlots[seatIdx].get(clockDay) ?? 0) + 1);
+    }
+
+    const startRelMin = w.openMin + bestStart * slotMin;
+    const endRelMin = startRelMin + L * slotMin;
+    const globalStartMin = (openDayNum - epochDayNum) * 1440 + startRelMin;
+    const globalEndMin = (openDayNum - epochDayNum) * 1440 + endRelMin;
+    seatPrevEndMin[seatIdx] = globalEndMin;
+
+    const endMinMod = endRelMin % 1440;
+    const endTimeStr = endMinMod === 0 && endRelMin === 1440 && endRelMin > startRelMin ? '24:00' : formatMinHHMM(endRelMin);
+
+    blocks.push({
+      seatIndex: seatIdx,
+      windowIndex: wi,
+      dateStr: w.dateStr,
+      displayDate: w.displayDate,
+      weekdayLabel: w.weekdayLabel,
+      startSlot: bestStart,
+      lengthSlots: L,
+      startTimeStr: formatMinHHMM(startRelMin),
+      endTimeStr,
+      startSec: globalStartMin * 60,
+      endSec: globalEndMin * 60,
+      scheduledSeconds: L * slotSec,
+      scheduledHours: (L * slotSec) / 3600,
+    });
+  };
+
+  if (hasAnyContinuousSpan) {
+    for (let seatIdx = 0; seatIdx < seatCount; seatIdx++) {
+      for (let wi = 0; wi < W; wi++) {
+        assignSeatWindow(wi, seatIdx);
+      }
+    }
+  } else {
+    for (let wi = 0; wi < W; wi++) {
+      for (let seatIdx = 0; seatIdx < seatCount; seatIdx++) {
+        assignSeatWindow(wi, seatIdx);
+      }
+    }
   }
 
   // Section 5 Automatic Roster Audit
@@ -337,6 +408,7 @@ export function buildGreedyRoster(
   const blocksPerSeatWindow = new Set<string>();
   const blocksBySeat = new Map<number, SeatShiftBlock[]>();
   const hoursBySeatClockDay = new Map<string, number>();
+  const blockAllocatedSlotsPerWindow = new Array<number>(W).fill(0);
 
   for (const b of blocks) {
     totalScheduledHours += b.scheduledHours;
@@ -350,8 +422,18 @@ export function buildGreedyRoster(
     if (b.scheduledHours > D + 1e-9) {
       auditErrors.push(`Seat ${b.seatIndex + 1} on ${b.displayDate}: scheduled ${b.scheduledHours}h > D=${D}h`);
     }
-    if (b.startSlot < 0 || b.startSlot + b.lengthSlots > w.slotCount) {
+    let spanLimitFromWi = w.slotCount;
+    let sw = b.windowIndex;
+    while (contToNext[sw]) {
+      sw++;
+      spanLimitFromWi += windows[sw].slotCount;
+    }
+    if (b.startSlot < 0 || b.startSlot >= w.slotCount || b.startSlot + b.lengthSlots > spanLimitFromWi) {
       auditErrors.push(`Seat ${b.seatIndex + 1} on ${b.displayDate}: block exceeds window bounds`);
+    }
+    for (let k = b.startSlot; k < b.startSlot + b.lengthSlots; k++) {
+      const pos = resolveSlot(b.windowIndex, k);
+      if (pos) blockAllocatedSlotsPerWindow[pos.wi] += 1;
     }
     if (allowedStartModMin) {
       const sRel = w.openMin + b.startSlot * slotMin;
@@ -404,8 +486,9 @@ export function buildGreedyRoster(
     const cov = coverageByWindow[wi] || [];
     const expectedL = Math.min(targetL, w.slotCount);
     const covSum = cov.reduce((acc, v) => acc + v, 0);
-    if (covSum !== seatCount * expectedL) {
-      auditErrors.push(`Window ${w.displayDate}: coverage sum ${covSum} != N*L (${seatCount * expectedL})`);
+    const expectedWinSlots = hasAnyContinuousSpan ? blockAllocatedSlotsPerWindow[wi] : seatCount * expectedL;
+    if (covSum !== expectedWinSlots) {
+      auditErrors.push(`Window ${w.displayDate}: coverage sum ${covSum} != expected (${expectedWinSlots})`);
     }
     for (let s = 0; s < cov.length; s++) {
       if (cov[s] < minCoverageObserved) minCoverageObserved = cov[s];
@@ -424,7 +507,7 @@ export function buildGreedyRoster(
     coverageByWindow,
     demandByWindow,
     epochDayNum,
-    auditPassed: auditErrors.length === 0 && blocks.length === seatCount * windows.length,
+    auditPassed: auditErrors.length === 0 && (hasAnyContinuousSpan || blocks.length === seatCount * windows.length),
     auditErrors,
     floorAuditPassed: floorAuditErrors.length === 0,
     floorAuditErrors,

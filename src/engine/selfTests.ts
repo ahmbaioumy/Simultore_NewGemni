@@ -21,6 +21,7 @@ import {
 } from './simulator';
 import { SheetColumn, buildXlsxBytes, inspectZipEntries } from './xlsxBuilder';
 import {
+  apply247AgentDefaults,
   computeShrinkageSummary,
   evaluateAgentScenario,
   generateSampleStaffingCsv,
@@ -893,6 +894,340 @@ export function runAllSelfTests(baseCfg: AppConfig): SelfTestResult[] {
       expected: 'Stops quickly with infeasibleReason (< 3000ms) and streams progress',
       observed: `reason="${ev.infeasibleReason ? 'SET' : 'NONE'}", elapsed=${elapsedMs}ms, progressCount=${progressCount}`,
       passed: pass,
+    });
+  }
+
+  // Test 32: Single Answer threshold T across Main, Daily/Interval floors, Agent Sim & What-If
+  {
+    const noFloorThresh =
+      !('slaThresholdSec' in (baseCfg.levels.dailyFloor as any)) &&
+      !('asaMaxSec' in (baseCfg.levels.dailyFloor as any)) &&
+      !('slaThresholdSec' in (baseCfg.levels.intervalFloor as any)) &&
+      !('asaMaxSec' in (baseCfg.levels.intervalFloor as any));
+    const asaDefaultOff = baseCfg.targets.asa.enabled === false;
+
+    const tCfgBase = cloneConfig(cfg);
+    tCfgBase.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '08:00';
+      w.closeTime = '12:00';
+    });
+    tCfgBase.targets.sla = { enabled: true, pct: 80, thresholdSec: 10 };
+    tCfgBase.targets.asa.enabled = false;
+    tCfgBase.levels.dailyFloor = { enabled: true, slaPct: 80, ansMinPct: 85 };
+    tCfgBase.levels.intervalFloor = { enabled: true, slaPct: 80, ansMinPct: 80, minVolumeToQualify: 1, minPassSharePct: 95 };
+    tCfgBase.randomness.arrivalPattern = 'evenly_spaced';
+    tCfgBase.randomness.ahtDist = 'fixed';
+    tCfgBase.agentSim.staffingInputType = 'template_search';
+    tCfgBase.agentSim.shiftTemplates = [
+      { ...tCfgBase.agentSim.shiftTemplates[0], startTime: '08:00', lengthHours: 4, paidBreaksCount: 0, lunchMin: 0, scheduledAuxMin: 0, acwSecPerCall: 0 },
+    ];
+    tCfgBase.agentSim.replications = 1;
+
+    // 40 calls in 30m with AHT=120s on 2 seats -> waits span ~0..45s so T=10 vs T=60 separates SL clearly
+    const tCsvRows = ['Date,Interval,Vol,AHT'];
+    for (const d of ['14/12/2026', '15/12/2026']) {
+      for (const iv of ['08:00', '08:30', '09:00', '09:30']) {
+        tCsvRows.push(`${d},${iv},40,120`);
+      }
+    }
+    const tRaw = parseRawCsv(tCsvRows.join('\n'), tCfgBase);
+    const tDem = processDemandData(tRaw, tRaw.detectedMapping, '__ALL__', tCfgBase);
+
+    const tCfg60 = cloneConfig(tCfgBase);
+    tCfg60.targets.sla.thresholdSec = 60;
+
+    const ev10 = evaluateSeatCount(tDem, 2, tCfgBase, 1, 777, 'final');
+    const ev60 = evaluateSeatCount(tDem, 2, tCfg60, 1, 777, 'final');
+
+    const ag10 = evaluateAgentScenario(tDem, 2, tCfgBase, { replications: 1, seedBase: 777, zeroBreakParityMode: true, includeWhatIf: true });
+    const ag60 = evaluateAgentScenario(tDem, 2, tCfg60, { replications: 1, seedBase: 777, zeroBreakParityMode: true, includeWhatIf: true });
+
+    const overallUp = ev60.overall.slaPct.mean > ev10.overall.slaPct.mean + 5;
+    const dailyUp =
+      ev60.byDay.length === 2 &&
+      ev60.byDay.every((d, i) => d.slaPct.mean > ev10.byDay[i].slaPct.mean + 5);
+    const intervalUp =
+      ev60.byInterval.some((r, i) => r.qualifiesForFloor && r.slaPct.mean > ev10.byInterval[i].slaPct.mean + 5);
+    const agentUp =
+      ag60.overall.slaPct.mean > ag10.overall.slaPct.mean + 5 &&
+      Math.abs((ag10.whatIfRows[0]?.slaPct ?? -1) - ag10.overall.slaPct.mean) < 1e-6 &&
+      Math.abs((ag60.whatIfRows[0]?.slaPct ?? -1) - ag60.overall.slaPct.mean) < 1e-6 &&
+      Math.abs(ev10.overall.slaPct.mean - ag10.overall.slaPct.mean) < 1e-6 &&
+      Math.abs(ev60.overall.slaPct.mean - ag60.overall.slaPct.mean) < 1e-6;
+    const floorCheckDescOk =
+      ev60.targetChecks.some((c) => c.level === 'Overall' && c.targetDesc.includes('within 60s')) &&
+      ev60.targetChecks.some((c) => c.level === 'Daily Floor') &&
+      ev60.targetChecks.some((c) => c.level === 'Interval Floor');
+
+    const pass = noFloorThresh && asaDefaultOff && overallUp && dailyUp && intervalUp && agentUp && floorCheckDescOk;
+    results.push({
+      id: 32,
+      name: 'Single Answer threshold T across targets, floors & Agent Sim',
+      expected: 'ASA default OFF; no per-floor T/ASA; T=10->60 increases SL in Main, Daily, Interval & Agent Sim consistently',
+      observed: `asaOff=${asaDefaultOff}, cleanFloors=${noFloorThresh}, main=${ev10.overall.slaPct.mean.toFixed(1)}%->${ev60.overall.slaPct.mean.toFixed(1)}%, ag=${ag10.overall.slaPct.mean.toFixed(1)}%->${ag60.overall.slaPct.mean.toFixed(1)}%`,
+      passed: pass,
+    });
+  }
+
+  // Test 33: 24/7 Continuity (no midnight cliff at 23:30; more seats improve 23:30)
+  {
+    const cCfg = cloneConfig(cfg);
+    cCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '00:00';
+      w.closeTime = '24:00';
+    });
+    cCfg.seats.productiveHoursPerDay = 8;
+    cCfg.calendar.minCoverageEnabled = true;
+    cCfg.calendar.minCoverageSeats = 6;
+    cCfg.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+    cCfg.targets.patience = { mode: 'exponential', meanOrCutoffSec: 180 };
+
+    const cRows: string[] = ['Date,Interval,Vol,AHT'];
+    for (const d of ['01/12/2026', '02/12/2026', '03/12/2026', '04/12/2026']) {
+      for (let s = 0; s < 48; s++) {
+        const hh = Math.floor((s * 30) / 60);
+        const mm = (s * 30) % 60;
+        const ts = `${hh < 10 ? '0' + hh : hh}:${mm === 0 ? '00' : '30'}`;
+        cRows.push(`${d},${ts},20,500`);
+      }
+    }
+    const cRaw = parseRawCsv(cRows.join('\n'), cCfg);
+    const cDem = processDemandData(cRaw, cRaw.detectedMapping, '__ALL__', cCfg);
+
+    const ev18 = evaluateSeatCount(cDem, 18, cCfg, 20, 2026, 'final');
+    const ev21 = evaluateSeatCount(cDem, 21, cCfg, 20, 2026, 'final');
+    const ev24 = evaluateSeatCount(cDem, 24, cCfg, 20, 2026, 'final');
+
+    // Compare steady-state continuous middle day (Day 1 & Day 2) 12:00 vs 23:30 at 21 seats (7 seats/slot)
+    const midRows = ev21.byInterval.filter((r) => (r.windowIndex === 1 || r.windowIndex === 2) && r.slotIndex === 24);
+    const lateRows = ev21.byInterval.filter((r) => (r.windowIndex === 1 || r.windowIndex === 2) && r.slotIndex === 47);
+    const midMean = midRows.reduce((a, r) => a + r.slaPct.mean, 0) / midRows.length;
+    const lateMean = lateRows.reduce((a, r) => a + r.slaPct.mean, 0) / lateRows.length;
+    const ciHalf = (k: { ciLow: number; ciHigh: number }) => (k.ciHigh - k.ciLow) / 2;
+    const diffCi = Math.hypot(
+      midRows.reduce((a, r) => a + ciHalf(r.slaPct), 0) / midRows.length,
+      lateRows.reduce((a, r) => a + ciHalf(r.slaPct), 0) / lateRows.length
+    );
+    const ciMatch = Math.abs(lateMean - midMean) <= diffCi;
+
+    const avgLateSla = (ev: typeof ev21) => {
+      const rows = ev.byInterval.filter((r) => r.windowIndex >= 0 && r.windowIndex <= 2 && r.slotIndex === 47);
+      return rows.reduce((a, r) => a + r.slaPct.mean, 0) / rows.length;
+    };
+    const late18 = avgLateSla(ev18);
+    const late21 = avgLateSla(ev21);
+    const late24 = avgLateSla(ev24);
+    const monotonicImprove = late21 > late18 + 3 && late24 > late21 + 3;
+
+    // Also verify Agent Sim midnight-spanning shifts cover 23:30 smoothly without cliff
+    const agCfg = cloneConfig(cCfg);
+    agCfg.agentSim.staffingInputType = 'auto_eligible';
+    agCfg.agentSim.eligibleStartsEnabled = true;
+    agCfg.agentSim.eligibleStartIntervals = ['00:00', '08:00', '16:00'];
+    agCfg.agentSim.autoShiftTemplate = {
+      ...agCfg.agentSim.autoShiftTemplate,
+      lengthHours: 8,
+      paidBreaksCount: 0,
+      lunchMin: 0,
+      scheduledAuxMin: 0,
+      acwSecPerCall: 0,
+    };
+    agCfg.agentSim.replications = 8;
+    const agEv = evaluateAgentScenario(cDem, 24, agCfg, { replications: 8, seedBase: 2026, includeWhatIf: false });
+    const agLate = agEv.byInterval.filter((r) => r.windowIndex === 1 && r.slotIndex === 47)[0]?.slaPct ?? 0;
+    const agMid = agEv.byInterval.filter((r) => r.windowIndex === 1 && r.slotIndex === 24)[0]?.slaPct ?? 0;
+    const agNoCliff = agEv.roster.assignments.some((a) => !a.isOffDay && a.startTimeStr === '16:00') && agLate > 55 && Math.abs(agLate - agMid) < 15;
+
+    const pass =
+      ciMatch &&
+      monotonicImprove &&
+      agNoCliff &&
+      ev21.auditPassed &&
+      ev21.seatRoster.every((s) => s.auditOk) &&
+      agEv.overall.conservationErrorMaxSec < 1e-4;
+
+    results.push({
+      id: 33,
+      name: '24/7 midnight continuity (23:30 matches midday CI & improves with seats)',
+      expected: '23:30 SL matches 12:00 within 95% CI, improves monotonically (18<21<24 seats), Agent Sim shifts span midnight',
+      observed: `mid=${midMean.toFixed(1)}% vs 23:30=${lateMean.toFixed(1)}% (diff=${Math.abs(lateMean - midMean).toFixed(2)} <= CI ${diffCi.toFixed(2)}), 23:30@18/21/24=${late18.toFixed(1)}%->${late21.toFixed(1)}%->${late24.toFixed(1)}%, ag23:30=${agLate.toFixed(1)}%`,
+      passed: pass,
+    });
+  }
+
+  // Test 34: Interval floor defaults (minVol=5, passShare=95%), pooled replication SL, and 3 worst infeasible slots
+  {
+    const defaultsOk =
+      baseCfg.levels.intervalFloor.minVolumeToQualify === 5 &&
+      baseCfg.levels.intervalFloor.minPassSharePct === 95;
+
+    const pCfg = cloneConfig(cfg);
+    pCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '08:00';
+      w.closeTime = '12:00';
+    });
+    pCfg.seats.productiveHoursPerDay = 4;
+    pCfg.randomness.arrivalPattern = 'poisson';
+    pCfg.randomness.ahtDist = 'exponential';
+    pCfg.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+    pCfg.levels.intervalFloor = {
+      enabled: true,
+      slaPct: 75,
+      ansMinPct: 80,
+      minVolumeToQualify: 5,
+      minPassSharePct: 95,
+    };
+
+    // Mixed slots: some < 5 (excluded from floor), most >= 5
+    const pRows = [
+      'Date,Interval,Vol,AHT',
+      '01/12/2026,08:00,2,300',
+      '01/12/2026,08:30,8,300',
+      '01/12/2026,09:00,15,300',
+      '01/12/2026,09:30,22,300',
+      '01/12/2026,10:00,28,300',
+      '01/12/2026,10:30,20,300',
+      '01/12/2026,11:00,12,300',
+      '01/12/2026,11:30,3,300',
+    ];
+    const pRaw = parseRawCsv(pRows.join('\n'), pCfg);
+    const pDem = processDemandData(pRaw, pRaw.detectedMapping, '__ALL__', pCfg);
+    const pEv = evaluateSeatCount(pDem, 4, pCfg, 15, 31415, 'final');
+
+    const qualCheck =
+      pEv.byInterval[0].qualifiesForFloor === false &&
+      pEv.byInterval[7].qualifiesForFloor === false &&
+      pEv.byInterval.slice(1, 7).every((r) => r.qualifiesForFloor === true);
+
+    const pooledExact = pEv.byInterval.every((r) => {
+      const exp = r.pooledAnswered > 0 ? (r.pooledInSla / r.pooledAnswered) * 100 : 100;
+      const passExp = !r.qualifiesForFloor || r.pooledSlaPct >= pCfg.levels.intervalFloor.slaPct;
+      return Math.abs(r.pooledSlaPct - exp) < 1e-9 && r.passesIntervalFloor === passExp;
+    });
+    const differsFromMean = pEv.byInterval.some((r) => r.qualifiesForFloor && Math.abs(r.pooledSlaPct - r.slaPct.mean) > 0.05);
+
+    const infCfg = cloneConfig(pCfg);
+    infCfg.seats.maxSeatsCap = 3;
+    infCfg.sim.rSearch = 10;
+    const infRes = runMinimumSeatSearch(pDem, infCfg);
+    const has3Worst =
+      infRes.status === 'INFEASIBLE' &&
+      (infRes.infeasibleWorstSlots?.length ?? 0) === 3 &&
+      (infRes.infeasibleWorstSlots ?? []).every((w) => w.reason.includes('SL') && w.date.length > 0 && w.interval.length > 0) &&
+      infRes.message.includes('Worst slots at 3 seats');
+
+    const pass = defaultsOk && qualCheck && pooledExact && differsFromMean && has3Worst;
+    results.push({
+      id: 34,
+      name: 'Interval floor defaults (5, 95%), pooled SL & 3 worst infeasible slots',
+      expected: 'Defaults=(5,95%); qualifies>=5; pooled=sum(inSla)/sum(ans); infeasible reports 3 worst slots & reasons',
+      observed: `def=(${baseCfg.levels.intervalFloor.minVolumeToQualify},${baseCfg.levels.intervalFloor.minPassSharePct}%), qualOk=${qualCheck}, pooledOk=${pooledExact}, diffMean=${differsFromMean}, worst=${infRes.infeasibleWorstSlots?.length ?? 0}`,
+      passed: pass,
+    });
+  }
+
+  // Test 35: Baseline What-If equals headline, HC >= rostered/day (24/7 days-off), Shrinkage +3 pts formula-only & no double-count
+  {
+    const hCfg = cloneConfig(cfg);
+    hCfg.calendar.weekdays.forEach((w) => {
+      w.open = true;
+      w.openTime = '00:00';
+      w.closeTime = '24:00';
+    });
+    hCfg.agentSim.staffingInputType = 'auto_eligible';
+    hCfg.agentSim.eligibleStartsEnabled = true;
+    hCfg.agentSim.shrinkageMode = 'flat_pct';
+    hCfg.agentSim.weeklyPattern.daysOffPerAgent = 2;
+    hCfg.agentSim.replications = 5;
+    hCfg.sim.rSearch = 5;
+    hCfg.sim.rFinal = 5;
+    hCfg.targets.sla = { enabled: true, pct: 80, thresholdSec: 20 };
+
+    const hRows: string[] = ['Date,Interval,Vol,AHT'];
+    for (const d of ['01/12/2026', '02/12/2026']) {
+      for (let s = 0; s < 48; s++) {
+        const hh = Math.floor((s * 30) / 60);
+        const mm = (s * 30) % 60;
+        const ts = `${hh < 10 ? '0' + hh : hh}:${mm === 0 ? '00' : '30'}`;
+        const v = s >= 16 && s < 36 ? 12 : 4;
+        hRows.push(`${d},${ts},${v},300`);
+      }
+    }
+    const hRaw = parseRawCsv(hRows.join('\n'), hCfg);
+    const hDem = processDemandData(hRaw, hRaw.detectedMapping, '__ALL__', hCfg);
+
+    const ev = runAgentPoolSearch(hDem, hCfg, { includeWhatIf: true });
+    const baseRow = ev.whatIfRows.find((r) => r.scenario === 'Baseline')!;
+    const shrRow = ev.whatIfRows.find((r) => r.scenario.startsWith('Shrinkage +'))!;
+    const maxRostered = Math.max(...ev.roster.rosteredAgentsByWindow);
+    const expectedBaseHc = (ev.rosteredAgentsPerDay * (7 / (7 - 2))) / (1 - ev.shrinkage.fraction);
+    const expectedShrHc = (ev.rosteredAgentsPerDay * (7 / (7 - 2))) / (1 - (ev.shrinkage.totalPct + hCfg.agentSim.whatIfShocks.shrinkagePts) / 100);
+
+    const baselineExact =
+      Boolean(baseRow) &&
+      baseRow.requiredFloorSeats === ev.requiredFloorSeats &&
+      baseRow.rosteredAgentsPerDay === ev.rosteredAgentsPerDay &&
+      Math.abs(baseRow.requiredHeadcountExact - ev.requiredHeadcountExact) < 1e-9 &&
+      baseRow.requiredHeadcountCeil === ev.requiredHeadcountCeil &&
+      baseRow.deltaHeadcount === 0;
+
+    const hcGeRostered =
+      ev.requiredHeadcountExact >= maxRostered &&
+      ev.requiredHeadcountCeil >= maxRostered &&
+      Math.abs(ev.requiredHeadcountExact - expectedBaseHc) < 1e-9;
+
+    const shrFormulaOnly =
+      Boolean(shrRow) &&
+      shrRow.requiredFloorSeats === ev.requiredFloorSeats &&
+      shrRow.rosteredAgentsPerDay === ev.rosteredAgentsPerDay &&
+      Math.abs(shrRow.slaPct - ev.overall.slaPct.mean) < 1e-12 &&
+      Math.abs(shrRow.asaSec - ev.overall.asaSec.mean) < 1e-12 &&
+      Math.abs(shrRow.requiredHeadcountExact - expectedShrHc) < 1e-9 &&
+      shrRow.deltaHeadcount === Math.ceil(expectedShrHc) - ev.requiredHeadcountCeil;
+
+    // Anti double-count: default meetingsPct=0, and simulated meeting aux excludes meetingsPct
+    const dcCfg = cloneConfig(hCfg);
+    dcCfg.agentSim.autoShiftTemplate.scheduledAuxMin = 15;
+    dcCfg.agentSim.autoShiftTemplate.auxType = 'meeting';
+    dcCfg.agentSim.shrinkage.meetingsPct = 5;
+    const dcEv = evaluateAgentScenario(hDem, ev.seatsOrPoolSize, dcCfg, { replications: 2, includeWhatIf: false });
+    const noDoubleCount = baseCfg.agentSim.shrinkage.meetingsPct === 0 && Math.abs(dcEv.shrinkage.totalPct - 14) < 1e-9;
+
+    const pass = baselineExact && hcGeRostered && shrFormulaOnly && noDoubleCount;
+    results.push({
+      id: 35,
+      name: 'Agent Sim What-If baseline parity, HC>=rostered (24/7) & Shrinkage +3pt formula',
+      expected: 'Baseline matches headline (delta=0); HC>=rostered with 7/5 cover; +3pt shrinkage changes HC by formula only; no aux double-count',
+      observed: `baseEq=${baselineExact} (floor=${ev.requiredFloorSeats}/${baseRow?.requiredFloorSeats}), HC=${ev.requiredHeadcountExact.toFixed(2)}>=${maxRostered}, shrOnly=${shrFormulaOnly} (${shrRow?.requiredHeadcountExact.toFixed(2)}), noDbl=${noDoubleCount}`,
+      passed: pass,
+    });
+
+    // Test 36: 2h eligible starts default, 24/7 auto-roster default & Simple-mode comparison
+    const exp2h = ['00:00', '02:00', '04:00', '06:00', '08:00', '10:00', '12:00', '14:00', '16:00', '18:00', '20:00', '22:00'];
+    const default2hOk = JSON.stringify(baseCfg.agentSim.eligibleStartIntervals) === JSON.stringify(exp2h);
+    const tplCfg = cloneConfig(hCfg);
+    tplCfg.agentSim.staffingInputType = 'template_search';
+    tplCfg.agentSim.eligibleStartsEnabled = false;
+    const switched247 = apply247AgentDefaults(hDem, tplCfg);
+    const non247Unchanged = apply247AgentDefaults(uatDemand, tplCfg);
+    const autoDefault247Ok =
+      switched247.agentSim.staffingInputType === 'auto_eligible' &&
+      switched247.agentSim.eligibleStartsEnabled === true &&
+      non247Unchanged.agentSim.staffingInputType === 'template_search';
+    const cmpOk =
+      Boolean(ev.simpleModeComparison) &&
+      ev.simpleModeComparison!.simpleModeMinSeats >= 1 &&
+      ev.simpleModeComparison!.deltaDailyShifts === ev.rosteredAgentsPerDay - ev.simpleModeComparison!.simpleModeMinSeats;
+
+    results.push({
+      id: 36,
+      name: '24/7 auto-roster default, 2h eligible starts & Simple-mode comparison',
+      expected: 'Default starts=every 2h; 24/7 datasets default to auto_eligible; result compares floor/shifts vs Simple min',
+      observed: `2h=${default2hOk}, auto247=${autoDefault247Ok}, cmp=${cmpOk} (agDay=${ev.rosteredAgentsPerDay} vs simple=${ev.simpleModeComparison?.simpleModeMinSeats ?? '?'})`,
+      passed: default2hOk && autoDefault247Ok && cmpOk,
     });
   }
 

@@ -16,7 +16,13 @@ import {
   parseRawCsv,
   processDemandData,
 } from './engine/csvCalendar';
-import { AgentSearchProgress, AgentSimEvaluation, ParsedStaffingCurve } from './engine/agentSimulator';
+import {
+  AgentSearchProgress,
+  AgentSimEvaluation,
+  ParsedStaffingCurve,
+  apply247AgentDefaults,
+  is247Demand,
+} from './engine/agentSimulator';
 import { SizingSearchResult } from './engine/simulator';
 import {
   CompareSizingResult,
@@ -138,19 +144,24 @@ export default function App() {
         setErrorBanner(`File "${name}" contains no readable CSV rows.`);
         return;
       }
+      const previewDemand = processDemandData(parsed, parsed.detectedMapping, '__ALL__', cfg);
+      if (previewDemand.valid && is247Demand(previewDemand, cfg)) {
+        setCfg((prev) => apply247AgentDefaults(previewDemand, prev));
+      }
       setErrorBanner(null);
       setFileName(name);
       setRawCsv(parsed);
       setMapping(parsed.detectedMapping);
       setSelectedSegment('__ALL__');
       setSearchResult(null);
+      setAgentResult(null);
     } catch (e: any) {
       setErrorBanner(`Failed to parse "${name}": ${e?.message || 'Unknown error'}`);
     }
   };
 
   const handleLoadDemo = (spec: DemoDatasetSpec) => {
-    const nextCfg = cloneConfig(cfg);
+    let nextCfg = cloneConfig(cfg);
     nextCfg.calendar.weekdays = nextCfg.calendar.weekdays.map((w) => ({
       ...w,
       open: spec.recommendedCalendar.openWeekdays.includes(w.weekday),
@@ -178,6 +189,10 @@ export default function App() {
 
     const csvText = generateDemoCsv(spec, nextCfg);
     const parsed = parseRawCsv(csvText, nextCfg);
+    const demoDemand = processDemandData(parsed, parsed.detectedMapping, '__ALL__', nextCfg);
+    if (demoDemand.valid && is247Demand(demoDemand, nextCfg)) {
+      nextCfg = apply247AgentDefaults(demoDemand, nextCfg);
+    }
     setCfg(nextCfg);
     setErrorBanner(null);
     setFileName(`${spec.id}.csv`);
@@ -185,6 +200,7 @@ export default function App() {
     setMapping(parsed.detectedMapping);
     setSelectedSegment('__ALL__');
     setSearchResult(null);
+    setAgentResult(null);
     setActivePage('demand_dq');
   };
 
