@@ -268,6 +268,8 @@ export interface HeadcountAssumptions {
   shrinkageMode: 'flat_pct' | 'real_offdays';
   requiredFloorSeats: number;
   rosteredAgentsPerDay: number;
+  openDaysPerWeek: number;
+  workDaysPerAgent: number;
   daysOffPerAgent: number;
   daysOffFactor: number;
   hcBeforeShrinkage: number;
@@ -344,6 +346,17 @@ export interface MinimalityVerification {
   poolMinus2Passed: boolean | null;
 }
 
+export interface TemplateComparisonRecommendation {
+  isTemplateBetter: boolean;
+  templateFloorSeats: number;
+  templateRosteredAgentsPerDay: number;
+  templateHeadcountExact: number;
+  templateHeadcountCeil: number;
+  autoFloorSeats: number;
+  autoHeadcountCeil: number;
+  message: string;
+}
+
 export interface AgentSimEvaluation {
   seatsOrPoolSize: number;
   requiredFloorSeats: number;
@@ -356,6 +369,7 @@ export interface AgentSimEvaluation {
   simpleModeComparison?: SimpleModeComparison;
   startRestrictionCost?: StartRestrictionCost;
   minimalityVerification?: MinimalityVerification;
+  templateRecommendation?: TemplateComparisonRecommendation;
   roster: AgentRosterResult;
   passed: boolean;
   occupancyCapPassed: boolean;
@@ -1207,17 +1221,33 @@ export function buildAgentRoster(
     if (isAutoEligible) {
       const lenMin = Math.min(Math.round(autoTpl.lengthHours * 60), w.slotCount * slotMin);
       const stepSlots = Math.max(1, cfg.sim.shiftGranularitySlots);
-      const maxStartOffset = canCrossNext
-        ? Math.max(0, w.closeMin - w.openMin - slotMin)
-        : Math.max(0, w.closeMin - w.openMin - lenMin);
-      for (let offMin = 0; offMin <= maxStartOffset; offMin += stepSlots * slotMin) {
-        const sMin = w.openMin + offMin;
-        const eMin = sMin + lenMin;
-        if (eMin > spanCloseMin) continue;
-        if (eligibleModSet) {
-          const modMin = ((sMin % 1440) + 1440) % 1440;
-          if (!eligibleModSet.has(modMin)) continue;
+      const stepMin = stepSlots * slotMin;
+      const latestFeasibleStart = canCrossNext
+        ? Math.max(w.openMin, w.closeMin - slotMin)
+        : Math.max(w.openMin, w.closeMin - lenMin);
+
+      const candidateStarts = new Set<number>();
+      // ALWAYS include open time
+      candidateStarts.add(w.openMin);
+
+      // ALWAYS include latest feasible start (close - shift length)
+      if (canCrossNext || w.closeMin - w.openMin >= lenMin) {
+        candidateStarts.add(latestFeasibleStart);
+      }
+
+      // Step every stepSlots from open time up to latestFeasibleStart
+      for (let sMin = w.openMin; sMin <= latestFeasibleStart; sMin += stepMin) {
+        if (!eligibleModSet || eligibleModSet.has(((sMin % 1440) + 1440) % 1440)) {
+          candidateStarts.add(sMin);
         }
+      }
+
+      const sortedStarts = Array.from(candidateStarts).sort((a, b) => a - b);
+      for (const sMin of sortedStarts) {
+        const eMin = sMin + lenMin;
+        // Only allow starts whose whole shift (and breaks) fits inside open window, unless 24/7 continuous
+        if (!canCrossNext && eMin > w.closeMin) continue;
+        if (eMin > spanCloseMin) continue;
         winCandidates.push({
           tpl: autoTpl,
           sMin,
